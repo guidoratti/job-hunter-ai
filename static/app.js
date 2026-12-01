@@ -467,9 +467,13 @@ function populateSearchOptions(opts) {
   }
 }
 
-function splitSemicolonList(raw) {
-  return String(raw || "")
-    .split(";")
+function splitSemicolonList(raw, allowFullSeparators = true) {
+  const txt = String(raw || "").trim();
+  if (!txt) return [];
+  // Accept , . ; / \ (and newlines) as item separators; for locations keep commas inside "City, Country" intact
+  const sep = allowFullSeparators ? /[;,./\\\n]+/ : /[;/\\\n]+/;
+  return txt
+    .split(sep)
     .map((s) => s.trim())
     .filter(Boolean);
 }
@@ -518,10 +522,10 @@ function bindCompanyAutocomplete() {
     const pos = input.selectionStart ?? val.length;
     const before = val.slice(0, pos);
     const after = val.slice(pos);
-    const lastSemi = before.lastIndexOf(";");
-    const tokenStart = lastSemi + 1;
-    const nextSemi = after.indexOf(";");
-    const tokenEnd = nextSemi === -1 ? val.length : pos + nextSemi;
+    const prevSepMatch = before.match(/[;,./\\\n](?=[^;,./\\\n]*$)/);
+    const tokenStart = prevSepMatch ? prevSepMatch.index + 1 : 0;
+    const nextSepIdx = after.search(/[;,./\\\n]/);
+    const tokenEnd = nextSepIdx === -1 ? val.length : pos + nextSepIdx;
     const token = val.slice(tokenStart, pos).trim();
     const existing = new Set(splitSemicolonList(val).map((c) => c.toLowerCase()));
     return { val, tokenStart, tokenEnd, token, existing };
@@ -818,8 +822,8 @@ async function startSearch() {
   if (document.getElementById("modeHybrid").checked) work_modes.push("hybrid");
   if (document.getElementById("modeRemote").checked) work_modes.push("remote");
 
-  const keywords = splitSemicolonList(document.getElementById("searchKeywords")?.value);
-  const locations = splitSemicolonList(document.getElementById("searchLocations")?.value);
+  const keywords = splitSemicolonList(document.getElementById("searchKeywords")?.value, true);
+  const locations = splitSemicolonList(document.getElementById("searchLocations")?.value, false);
 
   try {
     await api("/api/search", {
@@ -878,6 +882,30 @@ function salaryBadgeHtml(j) {
   return "";
 }
 
+function getSourceTag(source) {
+  return source === "linkedin"
+    ? "LinkedIn"
+    : source === "indeed"
+    ? "Indeed"
+    : source === "glassdoor"
+    ? "Glassdoor"
+    : source === "ziprecruiter"
+    ? "ZipRecruiter"
+    : source === "remotive"
+    ? "Remotive"
+    : source === "gupy"
+    ? "Gupy"
+    : "External";
+}
+
+function formatJobDisplayTitle(j) {
+  if (!j) return "";
+  const title = (j.title || "").trim();
+  const company = (j.company || "").trim();
+  const sourceTag = getSourceTag(j.source);
+  return `${title}${company ? ` / ${company}` : ""} (${sourceTag})`;
+}
+
 function renderJobs() {
   const container = document.getElementById("jobsList");
   const selectedCount = jobsCache.filter((j) => j.selected === 1).length;
@@ -897,20 +925,11 @@ function renderJobs() {
       const tierLabel = TIER_LABELS[j.priority_tier] || `P${j.priority_tier}`;
       const tierClass = j.priority_tier === 1 ? "badge-tier-1" : "";
       const statusClass = j.status === "applied" ? "badge-status-applied" : "";
-      const sourceTag =
-        j.source === "linkedin"
-          ? "LinkedIn"
-          : j.source === "indeed"
-          ? "Indeed"
-          : j.source === "glassdoor"
-          ? "Glassdoor"
-          : j.source === "ziprecruiter"
-          ? "ZipRecruiter"
-          : j.source === "remotive"
-          ? "Remotive"
-          : j.source === "gupy"
-          ? "Gupy"
-          : "External";
+      const sourceTag = getSourceTag(j.source);
+      const companyPart = (j.company || "").trim()
+        ? ` <span style="color:var(--muted); font-weight:500;">/</span> ${escapeHtml(j.company.trim())}`
+        : "";
+      const metaLine = [j.location, j.work_mode].filter(Boolean).map(escapeHtml).join(" • ");
       const applyLabel =
         j.apply_type === "easy_apply"
           ? "LinkedIn Easy Apply"
@@ -930,8 +949,8 @@ function renderJobs() {
           <div style="display:flex; gap:10px; align-items:flex-start;">
             <input type="checkbox" ${j.selected ? "checked" : ""} onchange="toggleSelect(${j.id}, this.checked)" style="margin-top:4px; width:16px; height:16px;" />
             <div>
-              <div class="job-title">${escapeHtml(j.title)} <span style="font-weight:600; font-size:0.86rem; color:#93c5fd;">(${escapeHtml(sourceTag)})</span></div>
-              <div class="job-meta">${escapeHtml(j.company)} • ${escapeHtml(j.location)} • ${escapeHtml(j.work_mode)}</div>
+              <div class="job-title">${escapeHtml(j.title)}${companyPart} <span style="font-weight:600; font-size:0.86rem; color:#93c5fd;">(${escapeHtml(sourceTag)})</span></div>
+              ${metaLine ? `<div class="job-meta">${metaLine}</div>` : ""}
               <div class="badges">
                 <span class="badge ${scoreClass}">Match: ${j.match_score}%</span>
                 <span class="badge ${tierClass}">${tierLabel}</span>
@@ -1055,7 +1074,7 @@ function updateCoverCharCount() {
 function viewMaterials(jobId) {
   activeLetterJobId = jobId;
   const job = jobsCache.find((j) => j.id === jobId);
-  document.getElementById("letterModalTitle").textContent = `Materials (${(job?.language || "pt").toUpperCase()}) — ${job?.title || ""}`;
+  document.getElementById("letterModalTitle").textContent = `Materials (${(job?.language || "pt").toUpperCase()}) — ${formatJobDisplayTitle(job)}`;
   document.getElementById("modalTLetter").value = job?.generated_t_letter || "";
   document.getElementById("modalCoverLetter").value = job?.generated_cover_letter || "";
   updateCoverCharCount();
@@ -1322,8 +1341,21 @@ async function loadProfile() {
   document.getElementById("profName").value = profileCache.full_name || "";
   document.getElementById("profEmail").value = profileCache.email || "";
   document.getElementById("profPhone").value = profileCache.phone || "";
+  if (document.getElementById("profDob")) document.getElementById("profDob").value = profileCache.date_of_birth || "";
+  if (document.getElementById("profCpf")) document.getElementById("profCpf").value = profileCache.cpf || "";
+  if (document.getElementById("profRg")) document.getElementById("profRg").value = profileCache.rg || "";
+  if (document.getElementById("profCnpj")) document.getElementById("profCnpj").value = profileCache.cnpj || "";
   document.getElementById("profLinkedin").value = profileCache.linkedin_url || "";
+  if (document.getElementById("profAddressStreet")) document.getElementById("profAddressStreet").value = profileCache.address_street || "";
+  if (document.getElementById("profAddressNumber")) document.getElementById("profAddressNumber").value = profileCache.address_number || "";
   document.getElementById("profCity").value = profileCache.city || "";
+  if (document.getElementById("profState")) document.getElementById("profState").value = profileCache.state || "";
+  if (document.getElementById("profCountry")) document.getElementById("profCountry").value = profileCache.country || "";
+  if (document.getElementById("profGender")) document.getElementById("profGender").value = profileCache.gender || "";
+  if (document.getElementById("profEthnicity")) document.getElementById("profEthnicity").value = profileCache.ethnicity || "";
+  if (document.getElementById("profAccessibility")) document.getElementById("profAccessibility").value = profileCache.accessibility || "";
+  if (document.getElementById("profVeteran")) document.getElementById("profVeteran").value = profileCache.veteran_status || "";
+  if (document.getElementById("profPublicOffice")) document.getElementById("profPublicOffice").value = profileCache.public_office || "";
   document.getElementById("profSalaryCurrency").value = profileCache.salary_currency || "BRL";
   document.getElementById("profSalaryPeriod").value = profileCache.salary_period || "monthly";
   document.getElementById("profSalaryMin").value = profileCache.salary_min || "";
@@ -1342,8 +1374,21 @@ async function saveProfile() {
     full_name: document.getElementById("profName").value,
     email: document.getElementById("profEmail").value,
     phone: document.getElementById("profPhone").value,
+    date_of_birth: document.getElementById("profDob")?.value || "",
+    cpf: document.getElementById("profCpf")?.value || "",
+    rg: document.getElementById("profRg")?.value || "",
+    cnpj: document.getElementById("profCnpj")?.value || "",
     linkedin_url: document.getElementById("profLinkedin").value,
+    address_street: document.getElementById("profAddressStreet")?.value || "",
+    address_number: document.getElementById("profAddressNumber")?.value || "",
     city: document.getElementById("profCity").value,
+    state: document.getElementById("profState")?.value || "",
+    country: document.getElementById("profCountry")?.value || "",
+    gender: document.getElementById("profGender")?.value || "",
+    ethnicity: document.getElementById("profEthnicity")?.value || "",
+    accessibility: document.getElementById("profAccessibility")?.value || "",
+    veteran_status: document.getElementById("profVeteran")?.value || "",
+    public_office: document.getElementById("profPublicOffice")?.value || "",
     salary_currency: document.getElementById("profSalaryCurrency").value,
     salary_period: document.getElementById("profSalaryPeriod").value,
     salary_min: parseInt(document.getElementById("profSalaryMin").value || "0", 10) || 0,
@@ -1417,9 +1462,13 @@ async function uploadDocument() {
   fd.append("doc_type", document.getElementById("docType").value);
   fd.append("language", document.getElementById("docLang").value);
   try {
-    await api("/api/documents/upload", { method: "POST", body: fd });
+    const res = await api("/api/documents/upload", { method: "POST", body: fd });
     fileInput.value = "";
     loadDocuments();
+    if (res && Array.isArray(res.auto_filled_fields) && res.auto_filled_fields.length) {
+      await loadProfile();
+      alert(`CV uploaded! Auto-filled profile fields from your CV: ${res.auto_filled_fields.join(", ")}`);
+    }
   } catch (e) {
     alert("Upload failed: " + e.message);
   } finally {

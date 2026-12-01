@@ -163,18 +163,82 @@ async def search_linkedin_jobs(
                         title = card_text.splitlines()[0].strip()
 
                     company = ""
+                    bad_company_tokens = ("promoted", "promovida", "easy apply", "candidatura simplificada", "actively recruiting", "recrutando ativamente")
+
+                    def _clean_company(val: str) -> str:
+                        c = re.sub(r"\s+", " ", (val or "")).strip(" ·|-•\t\n")
+                        if not c or len(c) > 90:
+                            return ""
+                        low = c.lower()
+                        if title and low == title.lower():
+                            return ""
+                        if any(low.startswith(b) or low == b for b in bad_company_tokens):
+                            return ""
+                        return c
+
+                    # 1. Detail pane selectors (classic + 2025/2026 LinkedIn DOM)
                     for c_sel in (
+                        ".job-details-jobs-unified-top-card__company-name a",
                         ".job-details-jobs-unified-top-card__company-name",
+                        ".jobs-unified-top-card__company-name a",
                         ".jobs-unified-top-card__company-name",
                         "a.topcard__org-name-link",
+                        ".jobs-details__main-content a[href*='/company/']",
+                        "[class*='job-details'] a[href*='/company/']",
+                        "main a[href*='/company/']",
                     ):
-                        el = page.locator(c_sel).first
-                        if await el.count() > 0:
-                            company = (await el.inner_text()).strip()
-                            if company:
-                                break
+                        loc_c = page.locator(c_sel)
+                        cnt_c = min(await loc_c.count(), 4)
+                        for ci in range(cnt_c):
+                            try:
+                                cand = _clean_company(await loc_c.nth(ci).inner_text())
+                                if cand:
+                                    company = cand
+                                    break
+                            except Exception:
+                                continue
+                        if company:
+                            break
+
+                    # 2. Card / parent list-item fallback (handles when `card` is an <a> inside an <li>)
+                    if not company:
+                        try:
+                            card_comp = await card.evaluate(
+                                """(el) => {
+                                    const box = el.closest('li, .job-card-container, [data-occludable-job-id], [data-job-id]') || el.parentElement || el;
+                                    const sels = [
+                                      '.artdeco-entity-lockup__subtitle',
+                                      '.job-card-container__primary-description',
+                                      '.job-card-container__company-name',
+                                      '[class*="company-name"]',
+                                      'a[href*="/company/"]',
+                                    ];
+                                    for (const s of sels) {
+                                      const n = box.querySelector(s);
+                                      if (n && n.innerText && n.innerText.trim()) return n.innerText.trim();
+                                    }
+                                    const lines = (box.innerText || '').split('\\n').map(x => x.trim()).filter(Boolean);
+                                    return lines.length > 1 ? lines[1] : '';
+                                }"""
+                            )
+                            company = _clean_company(card_comp)
+                        except Exception:
+                            pass
+
+                    # 3. Document title fallback ("Job Title | Company | LinkedIn")
+                    if not company:
+                        try:
+                            doc_title = (await page.title()) or ""
+                            parts = [p.strip() for p in doc_title.split("|") if p.strip()]
+                            if len(parts) >= 3 and "linkedin" in parts[-1].lower():
+                                company = _clean_company(parts[-2])
+                            elif " hiring " in doc_title.lower():
+                                company = _clean_company(doc_title.split(" hiring ", 1)[0])
+                        except Exception:
+                            pass
+
                     if not company and len(card_text.splitlines()) > 1:
-                        company = card_text.splitlines()[1].strip()
+                        company = _clean_company(card_text.splitlines()[1])
 
                     job_loc = loc
                     for l_sel in (
@@ -226,7 +290,9 @@ async def search_linkedin_jobs(
                     job_id = await db.upsert_job(raw_job)
                     saved_ids.append(job_id)
                     await browser_manager.update_search_progress(increment=1)
-                    await browser_manager.emit("job_added", {"job_id": job_id, "title": title, "score": raw_job["match_score"]})
+                    display_label = f"{title} / {company} (LinkedIn)" if company else f"{title} (LinkedIn)"
+                    await browser_manager.log(f"Indexed: {display_label} — Match {raw_job['match_score']}%", job_id=job_id)
+                    await browser_manager.emit("job_added", {"job_id": job_id, "title": title, "company": company, "score": raw_job["match_score"]})
                 except Exception as exc:
                     await browser_manager.log(f"Skipped LinkedIn card #{idx + 1}: {exc}", level="warning")
 

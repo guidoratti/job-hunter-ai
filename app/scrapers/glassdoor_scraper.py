@@ -127,7 +127,10 @@ async def search_glassdoor_jobs(
                     job_id = await db.upsert_job(raw_job)
                     saved_ids.append(job_id)
                     await browser_manager.update_search_progress(increment=1)
-                    await browser_manager.emit("job_added", {"job_id": job_id, "title": c["title"], "score": raw_job["match_score"]})
+                    comp = (c.get("company") or "").strip()
+                    display_label = f"{c['title']} / {comp} (Glassdoor)" if comp else f"{c['title']} (Glassdoor)"
+                    await browser_manager.log(f"Indexed: {display_label} — Match {raw_job['match_score']}%", job_id=job_id)
+                    await browser_manager.emit("job_added", {"job_id": job_id, "title": c["title"], "company": comp, "score": raw_job["match_score"]})
                 except Exception as exc:
                     await browser_manager.log(f"Skipped Glassdoor job: {type(exc).__name__}: {exc}", level="warning")
 

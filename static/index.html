@@ -318,9 +318,17 @@
         <div class="grid-3">
           <div><label>Full Name</label><input type="text" id="profName" /></div>
           <div><label>Email</label><input type="text" id="profEmail" /></div>
-          <div><label>Phone</label><input type="text" id="profPhone" /></div>
+          <div><label>Phone (digits or DDD + number)</label><input type="text" id="profPhone" placeholder="e.g. (11) 98182-5286" /></div>
+          <div><label>Date of Birth</label><input type="text" id="profDob" placeholder="e.g. 01/02/1983" /></div>
+          <div><label>CPF (stored locally only)</label><input type="text" id="profCpf" placeholder="e.g. 12345678900" /></div>
+          <div><label>RG (stored locally only)</label><input type="text" id="profRg" placeholder="e.g. 123456789" /></div>
+          <div><label>CNPJ (optional — blank fills N/A)</label><input type="text" id="profCnpj" placeholder="Leave blank if none (fills N/A)" /></div>
           <div><label>LinkedIn URL</label><input type="text" id="profLinkedin" /></div>
-          <div><label>City</label><input type="text" id="profCity" /></div>
+          <div><label>Address (Street)</label><input type="text" id="profAddressStreet" placeholder="e.g. Av. Paulista" /></div>
+          <div><label>Address Number</label><input type="text" id="profAddressNumber" placeholder="e.g. 1000" /></div>
+          <div><label>City</label><input type="text" id="profCity" placeholder="e.g. São Paulo" /></div>
+          <div><label>State</label><input type="text" id="profState" placeholder="e.g. SP" /></div>
+          <div><label>Country</label><input type="text" id="profCountry" placeholder="e.g. Brazil" /></div>
           <div>
             <label>Salary Currency &amp; Period</label>
             <div class="row" style="gap:6px;">
@@ -337,6 +345,61 @@
           </div>
           <div><label>Target Salary — Minimum</label><input type="number" id="profSalaryMin" placeholder="e.g. 18000" min="0" step="500" /></div>
           <div><label>Target Salary — Maximum</label><input type="number" id="profSalaryMax" placeholder="e.g. 28000" min="0" step="500" /></div>
+        </div>
+        <div style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border);">
+          <h4 style="margin:0 0 8px; font-size:0.9rem; color:var(--text);">Diversity, Accessibility &amp; Compliance (Optional — used to auto-fill ATS forms)</h4>
+          <div class="grid-3">
+            <div>
+              <label>Gender</label>
+              <select id="profGender">
+                <option value="">Prefer not to say / Blank</option>
+                <option value="Male">Male</option>
+                <option value="Female">Female</option>
+                <option value="Other">Other</option>
+              </select>
+            </div>
+            <div>
+              <label>Ethnicity / Race</label>
+              <input type="text" id="profEthnicity" list="ethnicityList" placeholder="e.g. White / Branca, Parda, Black..." />
+              <datalist id="ethnicityList">
+                <option value="White / Branca"></option>
+                <option value="Parda / Mixed"></option>
+                <option value="Black / Preta"></option>
+                <option value="Asian / Amarela"></option>
+                <option value="Indigenous / Indígena"></option>
+                <option value="Hispanic / Latino"></option>
+                <option value="Prefer not to say"></option>
+              </datalist>
+            </div>
+            <div>
+              <label>Accessibility / Disability (PCD)</label>
+              <input type="text" id="profAccessibility" list="accessibilityList" placeholder="e.g. None, Wheelchair, Impaired vision..." />
+              <datalist id="accessibilityList">
+                <option value="None (No disability)"></option>
+                <option value="Wheelchair / Physical"></option>
+                <option value="Impaired Vision / Visual"></option>
+                <option value="Hearing Impairment / Auditory"></option>
+                <option value="Neurodivergent / Intellectual"></option>
+                <option value="Prefer not to say"></option>
+              </datalist>
+            </div>
+            <div>
+              <label>Veteran Status</label>
+              <select id="profVeteran">
+                <option value="">Prefer not to say / Blank</option>
+                <option value="Never served">Never served (Not a veteran)</option>
+                <option value="Veteran">Veteran</option>
+              </select>
+            </div>
+            <div>
+              <label>Held Public Office</label>
+              <select id="profPublicOffice">
+                <option value="">Blank / Ask</option>
+                <option value="No">No</option>
+                <option value="Yes">Yes</option>
+              </select>
+            </div>
+          </div>
         </div>
         <p style="font-size:0.8rem; color:var(--muted); margin:8px 0 0;">
           💡 The AI estimates the market average salary for each job, marks whether it is <strong>In Range</strong>, <strong>Above Range</strong>, or <strong>Below Range</strong> on your dashboard, and automatically uses your target salary average when forms ask for salary expectation.

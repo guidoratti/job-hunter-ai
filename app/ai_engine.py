@@ -456,10 +456,26 @@ class AIEngine:
         eff_history = (lang_bucket.get("work_history") or "").strip() or profile.get("work_history", "")
         eff_t_letters = (lang_bucket.get("t_letter_examples") or "").strip() or profile.get("t_letter_examples", "")
 
+        addr_line = " ".join(x for x in (profile.get("address_street"), profile.get("address_number")) if x).strip()
+        demo_bits = []
+        if profile.get("date_of_birth"):
+            demo_bits.append(f"DOB: {profile['date_of_birth']}")
+        if profile.get("gender"):
+            demo_bits.append(f"Gender: {profile['gender']}")
+        if profile.get("ethnicity"):
+            demo_bits.append(f"Ethnicity: {profile['ethnicity']}")
+        if profile.get("accessibility"):
+            demo_bits.append(f"Accessibility/PCD: {profile['accessibility']}")
+        if profile.get("veteran_status"):
+            demo_bits.append(f"Veteran: {profile['veteran_status']}")
+        if profile.get("public_office"):
+            demo_bits.append(f"Held Public Office: {profile['public_office']}")
+
         parts = [
             f"Candidate Name: {profile.get('full_name')}",
             f"Contact: {profile.get('email')} | {profile.get('phone')} | {profile.get('linkedin_url')}",
-            f"Location: {profile.get('city')}, {profile.get('state')}, {profile.get('country')}",
+            f"Address: {addr_line} — {profile.get('city')}, {profile.get('state')}, {profile.get('country')}",
+            *(["Personal / EEO Info: " + " | ".join(demo_bits)] if demo_bits else []),
             f"Primary / Preferential Language: {pref_lang.upper()} (Active Reference Language: {active_lang.upper()})",
             f"Target Roles: {', '.join(profile.get('target_roles', []))}",
             f"Languages: {json.dumps(profile.get('languages', []), ensure_ascii=False)}",
@@ -570,7 +586,7 @@ class AIEngine:
 CANDIDATE PROFILE:
 {context}
 
-ACTIVE PREFERENCES (ONLY apply criteria listed here — any omitted/blank preference MUST NOT narrow or penalize the job):
+ACTIVE PREFERENCES (DIRECTION & PRIORITY ONLY — NEVER HARD RESTRICTIONS; boost matching jobs, do NOT exclude or harshly penalize strong roles from other companies/areas/industries; any omitted/blank preference MUST NOT narrow or penalize the job):
 {pref_block}
 
 CANDIDATE SALARY RANGE PREFERENCE:
@@ -594,9 +610,9 @@ LOCATION, LANGUAGE & WORK MODE RULES:
 - Allowed application languages: Portuguese ("pt"), English ("en"), Italian ("it").
 
 HUMAN & CULTURAL FIT SCORING RULES:
-- Evaluate how well the company's mission, culture, leadership style, and industry align with the candidate's Personal Positioning and Culture & Values — not just job title keywords.
-- Reward roles that match their preferred skills/domains and leadership/work style.
-- If the job clearly hits one of the candidate's Dealbreakers, reduce match_score significantly and explicitly call out the dealbreaker in match_reason.
+- Treat all user preferences (Preferred Companies, Area of Expertise, Skills, Industries, Seniority, Culture, Personal Positioning) strictly as **direction and prioritization boosters**, NOT as hard filters or exclusions. A strong role at another company or adjacent industry should still score well based on the candidate's CV.
+- Reward roles that align with the candidate's preferred companies, skills/domains, culture, and leadership/work style.
+- Only if the job clearly hits one of the candidate's explicit Dealbreakers should you reduce match_score significantly and call out the dealbreaker in match_reason.
 
 SALARY ESTIMATION RULES:
 - If the job description states a salary range, extract it accurately.
@@ -824,11 +840,12 @@ FORM FIELDS TO FILL (JSON):
 RULES:
 - For "select" or "radio" fields, your answer MUST match one of the provided "options" verbatim.
 - If a field asks where/how the candidate heard about this position (referral/source dropdown or text), ALWAYS answer "LinkedIn" (or select the exact option containing "LinkedIn").
-- For phone number fields on Brazilian jobs, ALWAYS exclude the "+55" country code and use the national format (DDD + number).
+- For phone number fields on Brazilian jobs, ALWAYS exclude "+55" and all special characters — use pure digits XXYYYYYZZZZ (e.g. 11981825286).
 - For "number" fields (e.g. years of experience), return ONLY a plain integer string like "13" or "8".
-- For salary expectation fields ("Pretensão salarial", "Salary expectation", "Aspettativa salariale"): use the realistic market average salary for this position ({est_avg} {est_cur}/{est_per} if > 0, otherwise estimate the market average for this role), ensuring it is at least the candidate's minimum ({u_min} {u_cur}/{u_per}) if a minimum is configured. Return plain numbers if the field type is "number".
-- For "checkbox" fields (terms/privacy/consent), return true only for standard privacy/consent; if unsure, put the field id in "needs_human".
-- NEVER fabricate sensitive personal IDs (CPF, RG, passport, date of birth, exact street address). If a required field asks for sensitive/unknown info, put its "id" in "needs_human" and omit it from "answers".
+- For salary expectation fields ("Pretensão salarial", "Salary expectation", "Aspettativa salariale"): use the realistic market average salary for this position ({est_avg} {est_cur}/{est_per} if > 0, otherwise estimate the market average for this role), ensuring it is AT LEAST the candidate's floor minimum ({u_min} {u_cur}/{u_per}) when a minimum is configured. Return plain numbers without currency symbols if numeric.
+- For "checkbox" or consent/agreement fields (terms, privacy, LGPD, recruitment platform registration): return true or choose the affirmative agreement option (e.g. "Combinado, estou de acordo.", "Concordo", "Sim").
+- For non-sensitive fields where the candidate does not have the requested information (e.g. CNPJ when no company is open, optional portfolio/GitHub, referral name, secondary links), return "N/A" instead of leaving it blank.
+- NEVER fabricate sensitive personal IDs (CPF, RG, passport, date of birth). Only fill them if present in the candidate profile; if missing and required, put the field id in "needs_human".
 - Keep text answers concise, accurate, and tailored to the job.
 
 Return ONLY a valid JSON object:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -31,7 +32,7 @@ from app.appliers.external_applier import apply_external_job
 from app.appliers.linkedin_applier import apply_linkedin_job
 from app.browser_manager import browser_manager
 from app.config import BASE_DIR, BROWSER_PROFILE_DIR, RESUMES_DIR, STATIC_DIR
-from app.document_parser import extract_text_from_file
+from app.document_parser import extract_contact_info_from_text, extract_text_from_file
 from app.scrapers.glassdoor_scraper import search_glassdoor_jobs
 from app.scrapers.indeed_scraper import search_indeed_jobs
 from app.scrapers.linkedin_peer_scraper import scan_linkedin_peer_titles
@@ -620,6 +621,36 @@ async def upload_document(
         language=language,
         extracted_text=extracted,
     )
+
+    # Auto-complete empty Master Profile contact & address fields from uploaded CV
+    auto_filled: list[str] = []
+    parsed_contact = extract_contact_info_from_text(extracted)
+    if parsed_contact:
+        profile = await db.get_profile()
+        changed = False
+        for field_key in (
+            "full_name",
+            "email",
+            "phone",
+            "linkedin_url",
+            "address_street",
+            "address_number",
+            "city",
+            "state",
+            "country",
+        ):
+            if not (profile.get(field_key) or "").strip() and parsed_contact.get(field_key):
+                profile[field_key] = parsed_contact[field_key]
+                auto_filled.append(field_key)
+                changed = True
+        if changed:
+            await db.save_profile(profile)
+            await browser_manager.log(
+                f"✨ Auto-completed profile from CV ({safe_name}): {', '.join(auto_filled)}",
+                level="success",
+            )
+
+    doc["auto_filled_fields"] = auto_filled
     await browser_manager.log(f"Uploaded {doc_type} ({language.upper()}): {safe_name} ({len(extracted)} chars extracted).")
     return doc
 
@@ -787,30 +818,42 @@ async def start_search(payload: SearchPayload):
             mp = payload.match_preferences or {}
 
             def _split_semi(raw: Any) -> list[str]:
-                return [s.strip() for s in str(raw or "").split(";") if s.strip()]
+                return [s.strip() for s in re.split(r"[;,./\\\n]+", str(raw or "")) if s.strip()]
 
-            keywords = [k.strip() for k in payload.keywords if k.strip()]
+            base_keywords: list[str] = []
+            for item in payload.keywords:
+                base_keywords.extend(_split_semi(item))
             expertise_terms = _split_semi(mp.get("area_of_expertise"))
             preferred_companies = _split_semi(mp.get("preferred_companies"))
             skill_terms = _split_semi(mp.get("skills"))
 
-            # Broaden search with Area of Expertise terms when provided
+            # Build ordered query list:
+            # 1) Preferred Companies FIRST (prioritizes discovery at those companies without restricting search)
+            # 2) General target role keywords (all other companies)
+            # 3) Area of Expertise & optional Skills (broad direction, never restrictive)
+            keywords: list[str] = []
+            seen_kw: set[str] = set()
+
+            def _add_kw(term: str) -> None:
+                t = term.strip()
+                if t and t.lower() not in seen_kw:
+                    seen_kw.add(t.lower())
+                    keywords.append(t)
+
+            if preferred_companies:
+                lead_role = base_keywords[0] if base_keywords else (expertise_terms[0] if expertise_terms else "")
+                for comp in preferred_companies[:6]:
+                    _add_kw(f"{lead_role} {comp}".strip() if lead_role else comp)
+
+            for k in base_keywords:
+                _add_kw(k)
+
             for area in expertise_terms[:4]:
-                if area.lower() not in {k.lower() for k in keywords}:
-                    keywords.append(area)
+                _add_kw(area)
 
             if payload.include_skills_in_search and skill_terms:
                 for sk in skill_terms[:4]:
-                    if sk.lower() not in {k.lower() for k in keywords}:
-                        keywords.append(sk)
-
-            # Add targeted Preferred Company queries (boosts discovery without excluding other companies)
-            if preferred_companies:
-                base_kw = keywords[0] if keywords else ""
-                for comp in preferred_companies[:4]:
-                    comp_query = f"{base_kw} {comp}".strip() if base_kw else comp
-                    if comp_query.lower() not in {k.lower() for k in keywords}:
-                        keywords.append(comp_query)
+                    _add_kw(sk)
 
             # If ALL keyword/expertise/company boxes are empty, never narrow — run an open broad search
             if not keywords:

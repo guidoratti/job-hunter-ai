@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 import re
 from typing import Any
@@ -12,22 +13,30 @@ from app.browser_manager import browser_manager
 
 
 def format_phone_for_job(raw_phone: str, job: dict[str, Any]) -> str:
-    """For Brazilian jobs, strip the +55 country code since national format is expected."""
+    """
+    Format candidate phone number cleanly without special characters.
+    For Brazilian jobs: strip +55/0055 and all non-digits -> XXYYYYYZZZZ (e.g. 11981825286).
+    For international jobs: keep leading '+' if present + digits only.
+    """
     phone = (raw_phone or "").strip()
     if not phone:
         return ""
     loc_low = (job.get("location") or "").lower()
-    is_br = (not job.get("is_international")) or any(
-        k in loc_low for k in ("brazil", "brasil", "são paulo", "sao paulo", "- sp", ", sp")
+    lang_low = (job.get("language") or "").lower()
+    is_br = (
+        lang_low == "pt"
+        or (not job.get("is_international"))
+        or any(k in loc_low for k in ("brazil", "brasil", "são paulo", "sao paulo", "- sp", ", sp", "br"))
     )
     if is_br:
-        # Strip leading +55 or 0055 (and optional whitespace/dash)
         cleaned = re.sub(r"^\s*(?:\+55|0055)[\s\-]*", "", phone)
         digits = re.sub(r"\D", "", cleaned)
         if len(digits) in (12, 13) and digits.startswith("55"):
-            cleaned = digits[2:]
-        return cleaned.strip()
-    return phone
+            digits = digits[2:]
+        return digits
+    has_plus = phone.startswith("+")
+    digits = re.sub(r"\D", "", phone)
+    return f"+{digits}" if has_plus and digits else digits
 
 
 def _parse_currency_numbers(text: str) -> list[float]:
@@ -73,8 +82,14 @@ def _parse_currency_numbers(text: str) -> list[float]:
     return nums
 
 
-def compute_target_salary(profile: dict[str, Any]) -> float | None:
-    """Compute the candidate's target average salary from salary_min / salary_max (or salary_expectation)."""
+def compute_target_salary(profile: dict[str, Any], job: dict[str, Any] | None = None) -> float | None:
+    """
+    Compute the salary expectation to enter on a form:
+    - If the job has an estimated average salary, use that average, normalized to the candidate's
+      salary period, and floored at the candidate's personalized minimum (salary_min) when the
+      position's average is lower than the candidate's floor.
+    - Otherwise fall back to the midpoint of salary_min / salary_max (or salary_expectation).
+    """
     try:
         smin = float(profile.get("salary_min") or 0)
     except (TypeError, ValueError):
@@ -83,6 +98,22 @@ def compute_target_salary(profile: dict[str, Any]) -> float | None:
         smax = float(profile.get("salary_max") or 0)
     except (TypeError, ValueError):
         smax = 0.0
+
+    user_period = (profile.get("salary_period") or "monthly").lower()
+    if job:
+        try:
+            job_avg = float(job.get("estimated_salary_avg") or 0)
+        except (TypeError, ValueError):
+            job_avg = 0.0
+        if job_avg > 0:
+            job_period = (job.get("estimated_salary_period") or "monthly").lower()
+            if user_period == "monthly" and job_period in ("yearly", "annual"):
+                job_avg /= 12.0
+            elif user_period in ("yearly", "annual") and job_period == "monthly":
+                job_avg *= 12.0
+            if smin > 0 and job_avg < smin:
+                return smin
+            return job_avg
 
     if smin > 0 and smax > 0:
         return (smin + smax) / 2.0
@@ -138,9 +169,10 @@ def select_salary_option(
     options: list[str],
     profile: dict[str, Any],
     question_label: str = "",
+    job: dict[str, Any] | None = None,
 ) -> str | None:
-    """Choose the option whose salary bracket contains (or is closest to) the candidate's average salary."""
-    target = compute_target_salary(profile)
+    """Choose the option whose salary bracket contains (or is closest to) the target salary."""
+    target = compute_target_salary(profile, job=job)
     if target is None or target <= 0 or not options:
         return None
 
@@ -205,55 +237,135 @@ async def detect_login_or_roadblock(page) -> str | None:
     return None
 
 
+async def _detect_page_language(page, job: dict[str, Any]) -> str:
+    """Prefer job['language'], but verify against obvious Portuguese/English cues on the live ATS form."""
+    base_lang = (job.get("language") or "pt").lower()
+    try:
+        snippet = await page.evaluate("() => (document.body?.innerText || '').slice(0, 2500).toLowerCase()")
+        pt_hits = sum(
+            1
+            for k in (
+                "anexar currículo",
+                "currículo",
+                "nome completo",
+                "celular com ddd",
+                "pretensão salarial",
+                "continuar inscrição",
+                "candidatar-se",
+                "português",
+            )
+            if k in snippet
+        )
+        en_hits = sum(
+            1
+            for k in (
+                "upload resume",
+                "attach resume",
+                "full name",
+                "salary expectation",
+                "submit application",
+                "work authorization",
+            )
+            if k in snippet
+        )
+        if pt_hits >= 2 and pt_hits > en_hits:
+            return "pt"
+        if en_hits >= 2 and en_hits > pt_hits:
+            return "en"
+    except Exception:
+        pass
+    return base_lang
+
+
+def get_active_form_targets(page) -> list[Any]:
+    """Return [page] plus any non-CAPTCHA child frames so embedded wizards (Typeform/InHire) are inspected."""
+    targets: list[Any] = [page]
+    try:
+        for fr in page.frames:
+            if fr == page.main_frame:
+                continue
+            f_url = (fr.url or "").lower()
+            if not f_url or f_url.startswith("about:") or any(
+                k in f_url for k in ("recaptcha", "hcaptcha", "turnstile", "doubleclick", "googletagmanager", "facebook")
+            ):
+                continue
+            targets.append(fr)
+    except Exception:
+        pass
+    return targets
+
+
 async def upload_matching_resume(page, job: dict[str, Any], container=None) -> bool:
-    """Upload the candidate's resume matching the job's language (pt/en/it) into any visible file input."""
-    resume = await db.get_resume_for_language(job.get("language", "pt"))
+    """Upload the candidate's resume matching the job/page language (pt/en/it) into any file input or dropzone."""
+    target_lang = await _detect_page_language(page, job)
+    resume = await db.get_resume_for_language(target_lang)
     if not resume:
         return False
     resume_path = Path(resume["stored_path"])
     if not resume_path.exists():
         return False
 
-    scope = container if container is not None else page
-    file_inputs = scope.locator("input[type='file']")
-    count = await file_inputs.count()
-    for i in range(count):
-        inp = file_inputs.nth(i)
+    scopes = [container] if container is not None else get_active_form_targets(page)
+
+    # 1. Direct <input type="file"> (works even when visually hidden inside custom buttons like '+ Anexar currículo')
+    for scope in scopes:
         try:
-            accept = (await inp.get_attribute("accept") or "").lower()
-            if "image" in accept and "pdf" not in accept and "doc" not in accept:
-                continue
-            await inp.set_input_files(str(resume_path))
-            await browser_manager.log(
-                f"📎 Uploaded resume '{resume['filename']}' ({resume['language'].upper()})",
-                job_id=job.get("id"),
-            )
-            return True
+            file_inputs = scope.locator("input[type='file']")
+            count = await file_inputs.count()
+            for i in range(count):
+                inp = file_inputs.nth(i)
+                try:
+                    accept = (await inp.get_attribute("accept") or "").lower()
+                    if "image" in accept and "pdf" not in accept and "doc" not in accept:
+                        continue
+                    await inp.set_input_files(str(resume_path))
+                    await asyncio.sleep(0.8)
+                    await browser_manager.log(
+                        f"📎 Uploaded resume '{resume['filename']}' ({resume['language'].upper()})",
+                        job_id=job.get("id"),
+                    )
+                    return True
+                except Exception:
+                    continue
         except Exception:
             continue
 
-    # Fallback for React/Vue dropzones that trigger a file chooser on button click (e.g., Quickin 'ESCOLHER ARQUIVO')
+    # 2. Fallback for React/Vue dropzones that trigger a file chooser on click (e.g., InHire '+ Anexar currículo', Quickin)
     upload_btn_texts = (
+        "anexar currículo",
+        "anexar curriculo",
         "escolher arquivo",
         "selecionar arquivo",
         "enviar currículo",
         "enviar curriculo",
-        "anexar currículo",
+        "carregar currículo",
+        "carregar curriculo",
         "upload resume",
+        "upload cv",
         "choose file",
         "attach resume",
         "carica cv",
     )
-    for txt in upload_btn_texts:
-        btn = scope.locator(f"button:has-text('{txt}'), label:has-text('{txt}'), [role='button']:has-text('{txt}')").first
-        if await btn.count() > 0:
+    for scope in scopes:
+        for txt in upload_btn_texts:
             try:
+                btn = scope.locator(
+                    f"button:has-text('{txt}'), label:has-text('{txt}'), [role='button']:has-text('{txt}'), "
+                    f"a:has-text('{txt}'), div:has-text('{txt}'), span:has-text('{txt}')"
+                ).last
+                if await btn.count() == 0:
+                    continue
                 if not await btn.is_visible():
                     continue
+                await btn.scroll_into_view_if_needed(timeout=3000)
                 async with page.expect_file_chooser(timeout=4000) as fc_info:
-                    await btn.click(timeout=3000)
+                    try:
+                        await btn.click(timeout=3000)
+                    except Exception:
+                        await btn.evaluate("n => n.click()")
                 fc = await fc_info.value
                 await fc.set_files(str(resume_path))
+                await asyncio.sleep(0.8)
                 await browser_manager.log(
                     f"📎 Uploaded resume via file chooser: '{resume['filename']}' ({resume['language'].upper()})",
                     job_id=job.get("id"),
@@ -280,22 +392,39 @@ async def fill_visible_form_fields(page, job: dict[str, Any], container=None) ->
       const seen = new Set();
 
       function getLabel(el) {
+        const isGeneric = (t) => !t || /^(digite sua resposta|type your answer|escreva aqui|sua resposta|your answer|resposta|answer|dd\/mm\/aaaa|mm\/dd\/yyyy|000\.000\.000-00|\+55)$/i.test(t.trim());
         if (el.id) {
           const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-          if (lbl && lbl.innerText.trim()) return lbl.innerText.trim();
+          if (lbl && !isGeneric(lbl.innerText)) return lbl.innerText.trim();
         }
         const parentLabel = el.closest('label');
-        if (parentLabel && parentLabel.innerText.trim()) return parentLabel.innerText.trim();
+        if (parentLabel && !isGeneric(parentLabel.innerText)) return parentLabel.innerText.trim();
         const group = el.closest('fieldset, .fb-dash-form-element, .form-group, .field, .v-input, .el-form-item');
         if (group) {
           const legend = group.querySelector('legend, label, .fb-dash-form-element__label, span[aria-hidden="true"]');
-          if (legend && legend.innerText.trim()) return legend.innerText.trim();
+          if (legend && !isGeneric(legend.innerText)) return legend.innerText.trim();
         }
-        // Climb up 2 parent divs for React/Vue layouts (e.g. Quickin) where <label> is a sibling above the input wrapper
+        // Climb up parent containers for React/Vue/Typeform/InHire layouts where question text is a heading/div above the input
         let p = el.parentElement;
-        for (let depth = 0; depth < 3 && p; depth++) {
-          const lbl = p.querySelector(':scope > label, :scope > div > label');
-          if (lbl && lbl.innerText.trim()) return lbl.innerText.trim();
+        for (let depth = 0; depth < 6 && p && p !== document.body; depth++) {
+          const lbl = p.querySelector(':scope > label, :scope > div > label, :scope > span > label');
+          if (lbl && !isGeneric(lbl.innerText)) return lbl.innerText.trim();
+          const headings = p.querySelectorAll('legend, h1, h2, h3, h4, p, [class*="question" i], [class*="title" i], [data-qa*="question" i]');
+          for (const h of headings) {
+            if (h.contains(el)) continue;
+            const txt = (h.innerText || '').trim();
+            if (txt && txt.length >= 2 && txt.length <= 260 && !isGeneric(txt)) {
+              return txt;
+            }
+          }
+          // Also check immediate previous sibling of this ancestor
+          const prev = p.previousElementSibling;
+          if (prev && !prev.contains(el)) {
+            const ptxt = (prev.innerText || '').trim();
+            if (ptxt && ptxt.length >= 2 && ptxt.length <= 260 && !isGeneric(ptxt)) {
+              return ptxt;
+            }
+          }
           p = p.parentElement;
         }
         const aria = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.name || '';
@@ -403,15 +532,27 @@ async def fill_visible_form_fields(page, job: dict[str, Any], container=None) ->
           continue;
         }
 
-        // Text / email / tel / number / textarea
-        if (el.value && el.value.trim().length > 0) continue;
+        // Text / email / tel / number / date / textarea
+        const curVal = (el.value || '').trim();
+        const labelTxt = getLabel(el);
+        const lowLabel = labelTxt.toLowerCase();
+        const isPhoneField = (
+          type === 'tel' ||
+          /phone|telefone|celular|whatsapp|ddd|telefono/i.test(lowLabel + ' ' + (el.name || '') + ' ' + (el.className || ''))
+        );
+        // Treat country-code-only prefilled phone inputs (e.g. "+55" on InHire) as UNFILLED!
+        const isPrefixOnlyPhone = isPhoneField && /^\+?\d{1,3}$/.test(curVal);
+        if (curVal.length > 0 && !isPrefixOnlyPhone) continue;
         el.setAttribute('data-jh-id', `jh_${idx}`);
         fields.push({
           id: `jh_${idx}`,
-          label: getLabel(el),
-          type: el.tagName === 'TEXTAREA' ? 'textarea' : (type === 'number' ? 'number' : 'text'),
+          label: labelTxt,
+          type: el.tagName === 'TEXTAREA' ? 'textarea' : (type === 'number' ? 'number' : (type === 'date' ? 'date' : 'text')),
+          input_type: type,
+          existing_prefix: isPrefixOnlyPhone ? curVal : '',
+          is_phone: isPhoneField,
           options: [],
-          required: el.required || el.getAttribute('aria-required') === 'true',
+          required: el.required || el.getAttribute('aria-required') === 'true' || labelTxt.includes('*'),
         });
         idx++;
       }
@@ -497,29 +638,58 @@ async def fill_visible_form_fields(page, job: dict[str, Any], container=None) ->
         "retribuzione",
         "ral",
     )
-    target_salary = compute_target_salary(profile)
+    target_salary = compute_target_salary(profile, job=job)
+    dob_raw = (profile.get("date_of_birth") or "").strip()
+    cpf_digits = re.sub(r"\D", "", profile.get("cpf") or "")
+    rg_clean = re.sub(r"[^0-9A-Za-z]", "", profile.get("rg") or "")
+    cnpj_raw = (profile.get("cnpj") or "").strip()
+    addr_street = (profile.get("address_street") or "").strip()
+    addr_number = (profile.get("address_number") or "").strip()
+    gender_val = (profile.get("gender") or "").strip()
+    ethnicity_val = (profile.get("ethnicity") or "").strip()
+    accessibility_val = (profile.get("accessibility") or "").strip()
+    veteran_val = (profile.get("veteran_status") or "").strip()
+    public_office_val = (profile.get("public_office") or "").strip()
+
+    def _match_option(opts_list: list[str], candidates: tuple[str, ...]) -> str | None:
+        for cand in candidates:
+            c_low = cand.lower()
+            for o in opts_list:
+                if c_low in o.lower():
+                    return o
+        return None
+
+    def _format_dob_for_field(raw_dob: str, ftype: str) -> str:
+        if not raw_dob:
+            return ""
+        if ftype == "date":
+            # Convert DD/MM/YYYY -> YYYY-MM-DD for native <input type="date">
+            m = re.match(r"^(\d{2})[/\-](\d{2})[/\-](\d{4})$", raw_dob)
+            if m:
+                return f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
+        return raw_dob
 
     for f in extracted:
         lbl = (f.get("label") or "").lower()
         ftype = f.get("type")
         opts = f.get("options") or []
 
-        # Rule: Match salary range options (radio/select) or text/number inputs to the candidate's average salary
+        # Rule: Match salary range options (radio/select) or text/number inputs to position avg (floored at user's min)
         is_salary_q = any(k in lbl for k in salary_keywords) or (ftype in ("radio", "select") and looks_like_salary_options(opts))
         if is_salary_q and target_salary is not None:
             if ftype in ("radio", "select") and opts:
-                best_salary_opt = select_salary_option(opts, profile, f.get("label") or "")
+                best_salary_opt = select_salary_option(opts, profile, f.get("label") or "", job=job)
                 if best_salary_opt:
                     direct_answers[f["id"]] = best_salary_opt
                     await browser_manager.log(
-                        f"💰 Matched average salary ({target_salary:,.0f}) → selected '{best_salary_opt}'",
+                        f"💰 Matched target salary ({target_salary:,.0f}) → selected '{best_salary_opt}'",
                         job_id=job.get("id"),
                     )
                     continue
             elif ftype in ("text", "number"):
                 direct_answers[f["id"]] = str(int(round(target_salary)))
                 await browser_manager.log(
-                    f"💰 Filled average salary expectation: {int(round(target_salary))}",
+                    f"💰 Filled target salary expectation: {int(round(target_salary))}",
                     job_id=job.get("id"),
                 )
                 continue
@@ -535,7 +705,111 @@ async def fill_visible_form_fields(page, job: dict[str, Any], container=None) ->
                 direct_answers[f["id"]] = "LinkedIn"
                 continue
 
-        if ftype in ("text", "textarea"):
+        # Rule: Auto-check standard privacy/terms/consent checkboxes
+        if ftype == "checkbox" and any(
+            k in lbl for k in ("concordo", "aceito", "de acordo", "política de privacidade", "politica de privacidade", "termos", "lgpd", "privacy", "terms", "agree", "consent")
+        ):
+            direct_answers[f["id"]] = True
+            continue
+
+        # Rules: Diversity / EEO / Accessibility / Veteran / Public Office (select, radio, or text)
+        if gender_val and any(k in lbl for k in ("gender", "gênero", "genero", "sexo", "identidade de gênero", "identidade de genero")):
+            g_low = gender_val.lower()
+            if ftype in ("select", "radio") and opts:
+                cands = (
+                    ("masculino", "homem", "male", "man")
+                    if g_low == "male"
+                    else ("feminino", "mulher", "female", "woman")
+                    if g_low == "female"
+                    else ("outro", "other", "não binário", "non-binary")
+                )
+                matched = _match_option(opts, cands)
+                if matched:
+                    direct_answers[f["id"]] = matched
+                    continue
+            elif ftype in ("text", "textarea"):
+                direct_answers[f["id"]] = gender_val
+                continue
+
+        if ethnicity_val and any(k in lbl for k in ("ethnicity", "race", "raça", "raca", "cor/raça", "cor ou raça", "etnia")):
+            if ftype in ("select", "radio") and opts:
+                tokens = tuple(t.strip() for t in re.split(r"[/,;]+", ethnicity_val) if t.strip())
+                matched = _match_option(opts, tokens)
+                if matched:
+                    direct_answers[f["id"]] = matched
+                    continue
+            elif ftype in ("text", "textarea"):
+                direct_answers[f["id"]] = ethnicity_val
+                continue
+
+        if accessibility_val and any(k in lbl for k in ("pcd", "deficiência", "deficiencia", "disability", "accessibility", "acessibilidade", "handicap")):
+            a_low = accessibility_val.lower()
+            is_none = any(k in a_low for k in ("none", "no disability", "nenhum", "não", "nao"))
+            if ftype in ("select", "radio") and opts:
+                cands = (
+                    ("não", "nao", "no", "nenhum", "none", "i do not have", "sem deficiência")
+                    if is_none
+                    else tuple(t.strip() for t in re.split(r"[/,;]+", accessibility_val) if t.strip()) + ("sim", "yes")
+                )
+                matched = _match_option(opts, cands)
+                if matched:
+                    direct_answers[f["id"]] = matched
+                    continue
+            elif ftype in ("text", "textarea"):
+                direct_answers[f["id"]] = "Não" if is_none and (job.get("language") == "pt") else accessibility_val
+                continue
+
+        if veteran_val and any(k in lbl for k in ("veteran", "veterano", "military", "serviço militar", "servico militar", "forças armadas")):
+            v_low = veteran_val.lower()
+            is_vet = "veteran" in v_low and "never" not in v_low and "not" not in v_low
+            if ftype in ("select", "radio") and opts:
+                cands = (
+                    ("i am a", "yes", "sim", "veteran", "veterano")
+                    if is_vet
+                    else ("not a protected veteran", "not a veteran", "never served", "no", "não", "nao")
+                )
+                matched = _match_option(opts, cands)
+                if matched:
+                    direct_answers[f["id"]] = matched
+                    continue
+            elif ftype in ("text", "textarea"):
+                direct_answers[f["id"]] = veteran_val
+                continue
+
+        if public_office_val and any(k in lbl for k in ("public office", "cargo público", "cargo publico", "agente público", "agente publico", "government official", "politically exposed", "pessoa politicamente exposta")):
+            is_yes = public_office_val.lower() in ("yes", "sim")
+            if ftype in ("select", "radio") and opts:
+                cands = ("sim", "yes") if is_yes else ("não", "nao", "no")
+                matched = _match_option(opts, cands)
+                if matched:
+                    direct_answers[f["id"]] = matched
+                    continue
+            elif ftype in ("text", "textarea"):
+                direct_answers[f["id"]] = ("Sim" if is_yes else "Não") if (job.get("language") == "pt") else public_office_val
+                continue
+
+        if ftype in ("text", "textarea", "number", "date"):
+            if f.get("is_phone") or any(k in lbl for k in ("phone", "telefone", "celular", "whatsapp", "ddd", "telefono")):
+                if formatted_phone:
+                    direct_answers[f["id"]] = formatted_phone
+                    continue
+            if any(k in lbl for k in ("data de nascimento", "nascimento", "birth date", "date of birth", "birthday", "dob", "data di nascita")):
+                if dob_raw:
+                    direct_answers[f["id"]] = _format_dob_for_field(dob_raw, ftype)
+                    continue
+            if "cnpj" in lbl:
+                direct_answers[f["id"]] = cnpj_raw if cnpj_raw else "N/A"
+                continue
+            if re.search(r"\bcpf\b", lbl):
+                if cpf_digits:
+                    f["doc_kind"] = "cpf"
+                    direct_answers[f["id"]] = cpf_digits
+                    continue
+            if re.search(r"\brg\b", lbl) or any(k in lbl for k in ("registro geral", "documento de identidade")):
+                if rg_clean:
+                    f["doc_kind"] = "rg"
+                    direct_answers[f["id"]] = rg_clean
+                    continue
             if any(k in lbl for k in ("first name", "primeiro nome", "nome proprio")) and "last" not in lbl:
                 direct_answers[f["id"]] = (profile.get("full_name") or "").split()[0] if profile.get("full_name") else ""
                 continue
@@ -549,11 +823,23 @@ async def fill_visible_form_fields(page, job: dict[str, Any], container=None) ->
             if "email" in lbl or "e-mail" in lbl:
                 direct_answers[f["id"]] = profile.get("email", "")
                 continue
-            if any(k in lbl for k in ("phone", "telefone", "celular", "whatsapp", "telefono")):
-                direct_answers[f["id"]] = formatted_phone
-                continue
             if "linkedin" in lbl:
                 direct_answers[f["id"]] = profile.get("linkedin_url", "")
+                continue
+            if addr_number and any(k in lbl for k in ("número", "numero", "house number", "street number", "address number", "nº")) and not any(k in lbl for k in ("telefone", "celular", "phone", "whatsapp", "cpf", "cnpj", "rg")):
+                direct_answers[f["id"]] = addr_number
+                continue
+            if addr_street and any(k in lbl for k in ("street", "logradouro", "rua", "endereço", "endereco", "address")) and not any(k in lbl for k in ("email", "e-mail", "linkedin", "url", "web", "number", "número", "numero")):
+                direct_answers[f["id"]] = addr_street
+                continue
+            if any(k in lbl for k in ("cidade", "city", "localidade")) and profile.get("city"):
+                direct_answers[f["id"]] = profile.get("city", "")
+                continue
+            if any(k in lbl for k in ("estado", "state", "uf")) and "civil" not in lbl and profile.get("state"):
+                direct_answers[f["id"]] = profile.get("state", "")
+                continue
+            if any(k in lbl for k in ("país", "pais", "country")) and profile.get("country"):
+                direct_answers[f["id"]] = profile.get("country", "")
                 continue
             if ftype == "textarea" and any(k in lbl for k in cover_letter_keywords):
                 letter = job.get("generated_cover_letter") or job.get("generated_t_letter")
@@ -586,6 +872,18 @@ async def fill_visible_form_fields(page, job: dict[str, Any], container=None) ->
 
     all_answers = {**direct_answers, **ai_answers}
     field_by_id = {f["id"]: f for f in extracted}
+
+    # For unavailable non-sensitive text fields (e.g. CNPJ, portfolio, referral name), fill "N/A" instead of stalling
+    sensitive_missing_keywords = ("cpf", "rg", "passaporte", "passport", "data de nascimento", "birth date", "date of birth")
+    for fid in list(needs_human_ids):
+        meta = field_by_id.get(fid)
+        if not meta:
+            continue
+        if meta.get("type") in ("text", "textarea"):
+            mlbl = (meta.get("label") or "").lower()
+            if not any(sk in mlbl for sk in sensitive_missing_keywords):
+                all_answers[fid] = "N/A"
+                needs_human_ids.discard(fid)
 
     filled_count = 0
     for fid, val in all_answers.items():
@@ -665,10 +963,298 @@ async def fill_visible_form_fields(page, job: dict[str, Any], container=None) ->
                     filled_count += 1
             else:
                 el = scope.locator(f"[data-jh-id='{fid}']").first
-                await el.fill(str(val))
+                await el.scroll_into_view_if_needed(timeout=3000)
+                val_str = str(val)
+                doc_kind = meta.get("doc_kind")
+                existing_prefix = (meta.get("existing_prefix") or "").strip()
+                if doc_kind in ("cpf", "rg"):
+                    await _fill_brazilian_doc_field(el, val_str, doc_kind)
+                elif existing_prefix:
+                    # Masked country-code phone inputs (e.g. "+55" on InHire/react-phone-input-2):
+                    # focus at end and type digits cleanly so the component keeps +55 and formats properly.
+                    await el.click(timeout=3000)
+                    await el.press("End")
+                    await el.type(val_str, delay=25)
+                    after_digits = re.sub(r"\D", "", await el.input_value())
+                    expected_tail = re.sub(r"\D", "", val_str)[-8:]
+                    if expected_tail and expected_tail not in after_digits:
+                        await el.fill(f"{existing_prefix}{val_str}")
+                else:
+                    await el.fill(val_str)
                 filled_count += 1
         except Exception:
             if meta.get("required"):
                 needs_human_ids.add(fid)
 
     return filled_count, [field_by_id[fid]["label"] or fid for fid in needs_human_ids if fid in field_by_id]
+
+
+async def _fill_brazilian_doc_field(el, raw_val: str, doc_kind: str) -> None:
+    """
+    Fill CPF or RG safely without truncating digits:
+    - Always types clean unformatted characters first so JS auto-masks insert dots/dashes automatically
+      AND digits-only fields (e.g. maxlength=11) never cut off trailing digits.
+    - Verifies the full digit count landed in the input.
+    - For RG: if a numeric-only field rejects a trailing check letter (e.g. 'X'), falls back to digits-only.
+    - Only inserts literal punctuation (000.000.000-00 / 00.000.000-X) if the input's HTML5 pattern
+      explicitly rejects unformatted input AND maxlength allows punctuation.
+    """
+    max_len_attr = await el.get_attribute("maxlength")
+    try:
+        max_len = int(max_len_attr) if max_len_attr and int(max_len_attr) > 0 else None
+    except ValueError:
+        max_len = None
+
+    if doc_kind == "cpf":
+        digits = re.sub(r"\D", "", raw_val)
+        await el.click(timeout=3000)
+        await el.fill("")
+        await el.type(digits, delay=20)
+        actual = await el.input_value()
+        actual_digits = re.sub(r"\D", "", actual)
+        if actual_digits != digits:
+            await el.fill(digits)
+            actual = await el.input_value()
+            actual_digits = re.sub(r"\D", "", actual)
+
+        # Only apply literal dots/dash if HTML5 pattern explicitly demands them and maxlength permits 14 chars
+        if len(digits) == 11 and (max_len is None or max_len >= 14):
+            try:
+                pattern_mismatch = await el.evaluate("n => Boolean(n.validity && n.validity.patternMismatch)")
+            except Exception:
+                pattern_mismatch = False
+            if pattern_mismatch and "." not in actual:
+                formatted = f"{digits[:3]}.{digits[3:6]}.{digits[6:9]}-{digits[9:]}"
+                await el.fill(formatted)
+        return
+
+    # RG handling: e.g. '35546844X' -> try clean alnum first, fallback to digits-only if 'X' rejected
+    clean_alnum = re.sub(r"[^0-9A-Za-z]", "", raw_val).upper()
+    digits_only = re.sub(r"\D", "", clean_alnum)
+    input_type = (await el.get_attribute("type") or "").lower()
+
+    initial = digits_only if input_type == "number" else clean_alnum
+    if max_len is not None and len(initial) > max_len:
+        # If maxlength matches digits-only length (e.g. 8 digits without check digit), use digits_only
+        initial = digits_only[:max_len]
+
+    await el.click(timeout=3000)
+    await el.fill("")
+    await el.type(initial, delay=20)
+    actual = await el.input_value()
+    actual_alnum = re.sub(r"[^0-9A-Za-z]", "", actual).upper()
+
+    # If typing failed or input rejected the trailing letter 'X' causing empty/partial value, fallback to digits_only
+    if len(re.sub(r"\D", "", actual_alnum)) < len(digits_only):
+        await el.fill(digits_only)
+        actual = await el.input_value()
+
+    # Only apply literal punctuation if HTML5 pattern explicitly demands it and maxlength allows it
+    if len(clean_alnum) >= 8 and (max_len is None or max_len >= len(clean_alnum) + 3):
+        try:
+            pattern_mismatch = await el.evaluate("n => Boolean(n.validity && n.validity.patternMismatch)")
+        except Exception:
+            pattern_mismatch = False
+        if pattern_mismatch and "." not in actual and len(clean_alnum) == 9:
+            formatted = f"{clean_alnum[:2]}.{clean_alnum[2:5]}.{clean_alnum[5:8]}-{clean_alnum[8]}"
+            await el.fill(formatted)
+
+
+async def try_click_agreement_choices(target, job_id: int | None = None) -> bool:
+    """
+    Click single-choice agreement/consent option cards in Typeform/InHire/Gupy wizards
+    (e.g. 'Combinado, estou de acordo.', 'Concordo', 'I agree').
+    Returns True if a choice was clicked.
+    """
+    agreement_patterns = (
+        "combinado, estou de acordo",
+        "estou de acordo",
+        "sim, estou de acordo",
+        "li e concordo",
+        "concordo com os termos",
+        "concordo",
+        "aceito",
+        "ciente",
+        "i agree",
+        "agree",
+        "i accept",
+    )
+    for pat in agreement_patterns:
+        try:
+            loc = target.locator(
+                f"button:has-text('{pat}'), [role='radio']:has-text('{pat}'), "
+                f"[role='option']:has-text('{pat}'), [role='button']:has-text('{pat}'), "
+                f"label:has-text('{pat}'), li:has-text('{pat}'), div[tabindex]:has-text('{pat}')"
+            )
+            cnt = await loc.count()
+            for idx in range(min(cnt, 5)):
+                el = loc.nth(idx)
+                try:
+                    if not await el.is_visible():
+                        continue
+                    txt = (await el.inner_text()).strip()
+                    if not txt or len(txt) > 90:
+                        continue
+                    # Skip if already selected/checked
+                    aria_checked = (await el.get_attribute("aria-checked") or "").lower()
+                    aria_pressed = (await el.get_attribute("aria-pressed") or "").lower()
+                    aria_selected = (await el.get_attribute("aria-selected") or "").lower()
+                    data_selected = (await el.get_attribute("data-selected") or "").lower()
+                    if "true" in (aria_checked, aria_pressed, aria_selected, data_selected):
+                        return False
+                    await el.scroll_into_view_if_needed(timeout=2000)
+                    await el.click(timeout=3000)
+                    await asyncio.sleep(0.5)
+                    await browser_manager.log(f"✅ Selected agreement option: '{txt}'", job_id=job_id)
+                    return True
+                except Exception:
+                    continue
+        except Exception:
+            continue
+    return False
+
+
+async def try_click_wizard_button(
+    target,
+    allow_submit: bool = False,
+    job_id: int | None = None,
+) -> str:
+    """
+    Locate and click the next step button in a multi-step ATS/questionnaire wizard.
+    Returns:
+      - 'advanced' if an intermediate button (Continuar inscrição, Iniciar, OK, Próximo, Avançar, Next...) was clicked
+      - 'submitted' if a final submit button (Enviar, Finalizar candidatura, Submit...) was clicked
+      - 'needs_submit_approval' if a final submit button is visible and enabled, but allow_submit=False
+      - 'none' if no clickable wizard button was found
+    """
+    advance_patterns = (
+        "continuar inscrição",
+        "continuar inscricao",
+        "continuar candidatura",
+        "iniciar",
+        "começar",
+        "comecar",
+        "start",
+        "begin",
+        "salvar e continuar",
+        "próxima etapa",
+        "proxima etapa",
+        "próximo",
+        "proximo",
+        "avançar",
+        "avancar",
+        "continuar",
+        "next",
+        "continue",
+        "ok",
+    )
+    submit_patterns = (
+        "enviar candidatura",
+        "finalizar candidatura",
+        "finalizar inscrição",
+        "finalizar inscricao",
+        "concluir candidatura",
+        "concluir inscrição",
+        "concluir",
+        "submit application",
+        "send application",
+        "invia candidatura",
+        "enviar",
+        "submit",
+    )
+
+    async def _find_clickable(patterns: tuple[str, ...]):
+        for pat in patterns:
+            try:
+                loc = target.locator(f"button:has-text('{pat}'), [role='button']:has-text('{pat}'), input[type='submit']")
+                cnt = await loc.count()
+                for idx in range(min(cnt, 8)):
+                    el = loc.nth(idx)
+                    try:
+                        if not await el.is_visible():
+                            continue
+                        if await el.is_disabled():
+                            continue
+                        aria_dis = (await el.get_attribute("aria-disabled") or "").lower()
+                        if aria_dis == "true":
+                            continue
+                        txt = (await el.inner_text()).strip() or (await el.get_attribute("value") or "").strip()
+                        low = re.sub(r"\s+", " ", txt).strip(" >›→↵").lower()
+                        if not low or len(low) > 45:
+                            continue
+                        # Exact/clean match for short tokens like 'ok' so we don't click 'Cookies' or 'Book'
+                        if pat == "ok":
+                            if low not in ("ok", "ok >", "ok ›"):
+                                continue
+                        elif pat not in low:
+                            continue
+                        return el, txt
+                    except Exception:
+                        continue
+            except Exception:
+                continue
+        return None, ""
+
+    btn, txt = await _find_clickable(advance_patterns)
+    if btn is not None:
+        await btn.scroll_into_view_if_needed(timeout=3000)
+        try:
+            await btn.click(timeout=4000)
+        except Exception:
+            await btn.evaluate("n => n.click()")
+        await browser_manager.log(f"➡️ Clicked '{txt}'", job_id=job_id)
+        return "advanced"
+
+    s_btn, s_txt = await _find_clickable(submit_patterns)
+    if s_btn is not None:
+        if not allow_submit:
+            return "needs_submit_approval"
+        await s_btn.scroll_into_view_if_needed(timeout=3000)
+        try:
+            await s_btn.click(timeout=4000)
+        except Exception:
+            await s_btn.evaluate("n => n.click()")
+        await browser_manager.log(f"🚀 Clicked final submit button: '{s_txt}'", level="success", job_id=job_id)
+        return "submitted"
+
+    return "none"
+
+
+async def check_application_success(page, job_id: int | None = None) -> bool:
+    """Detect common PT/EN/IT application confirmation screens and click 'Fechar'/'Close' if present."""
+    success_phrases = (
+        "inscrição feita com sucesso",
+        "inscricao feita com sucesso",
+        "candidatura enviada",
+        "candidatura realizada",
+        "candidatura concluída",
+        "candidatura concluida",
+        "recebemos sua candidatura",
+        "obrigado por se candidatar",
+        "obrigada por se candidatar",
+        "você se inscreveu na vaga",
+        "application submitted",
+        "application received",
+        "thank you for applying",
+        "thanks for applying",
+        "you've applied",
+        "candidatura inviata",
+    )
+    for target in get_active_form_targets(page):
+        try:
+            body_low = (await target.evaluate("() => (document.body?.innerText || '').slice(0, 6000).toLowerCase()")) or ""
+            if any(p in body_low for p in success_phrases):
+                await browser_manager.log("🎉 Confirmation screen detected — application succeeded!", level="success", job_id=job_id)
+                for close_txt in ("fechar", "close", "concluir"):
+                    try:
+                        cbtn = target.locator(f"button:has-text('{close_txt}')").first
+                        if await cbtn.count() > 0 and await cbtn.is_visible():
+                            await cbtn.click(timeout=2500)
+                            await asyncio.sleep(0.5)
+                            break
+                    except Exception:
+                        continue
+                return True
+        except Exception:
+            continue
+    return False
