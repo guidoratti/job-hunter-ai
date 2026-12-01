@@ -1,7 +1,8 @@
-"""Google Gemini AI engine for job matching, language detection, T-Letters, and form filling."""
+"""Multi-vendor AI engine (Ollama, OpenRouter, Gemini, OpenAI, Anthropic) for job matching, letters, CV audits, and form filling."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Any
@@ -192,7 +193,7 @@ def _to_monthly_brl(amount: float, currency: str, period: str) -> float:
         return 0.0
     rate = FX_TO_BRL.get((currency or "BRL").upper(), 1.0)
     brl = amount * rate
-    return brl / 12.0 if (period or "monthly").lower() == "yearly" else brl
+    return brl / 12.0 if (period or "monthly").lower() in ("yearly", "annual") else brl
 
 
 def evaluate_salary_fit(
@@ -389,7 +390,7 @@ class AIEngine:
             if not api_key:
                 continue
             try:
-                return self._call_provider(prov, model_id, api_key, prompt)
+                return await asyncio.to_thread(self._call_provider, prov, model_id, api_key, prompt)
             except Exception as exc:
                 last_err = exc
                 continue
@@ -401,7 +402,7 @@ class AIEngine:
         keys = await self._get_provider_keys()
         if prov == "ollama":
             base_url = (keys.get("ollama") or "http://127.0.0.1:11434").rstrip("/")
-            resp = httpx.get(f"{base_url}/api/tags", timeout=8.0)
+            resp = await asyncio.to_thread(httpx.get, f"{base_url}/api/tags", timeout=8.0)
             resp.raise_for_status()
             models = [m.get("name", "") for m in resp.json().get("models", [])]
             summary = ", ".join(models[:5]) if models else "Running (no models pulled yet — run: ollama pull gemma3:12b)"
@@ -417,32 +418,37 @@ class AIEngine:
             "openrouter": "google/gemma-3-27b-it:free",
         }
         model_id = parse_model_spec(model_spec)[1] if model_spec else default_ping.get(prov, "")
-        reply = self._call_provider(prov, model_id, api_key, "Reply with just OK")
+        reply = await asyncio.to_thread(self._call_provider, prov, model_id, api_key, "Reply with just OK")
         return {"provider": prov, "model": model_id, "reply": reply.strip()[:80]}
 
-    async def build_candidate_context(self, target_lang: str | None = None, compact: bool = False) -> str:
-        profile = await db.get_profile()
-        docs = [] if compact else await db.list_documents(include_text=True)
-        mp = profile.get("match_preferences") or {}
-        pref_lang = (profile.get("preferred_language") or "pt").lower()
-        active_lang = (target_lang or pref_lang).lower()
-
-        # Deduplicate documents by filename and prioritize files matching active_lang (then pref_lang)
-        seen_files: set[str] = set()
+    async def _get_ordered_unique_docs(self, active_lang: str, pref_lang: str | None = None) -> list[dict[str, Any]]:
+        """Return deduplicated uploaded documents sorted by priority (primary first), language match, then doc_type."""
+        docs = await db.list_documents(include_text=True)
+        seen: set[str] = set()
         unique_docs: list[dict[str, Any]] = []
         for d in docs:
             key = f"{d['language']}:{d['filename']}"
-            if key not in seen_files:
-                seen_files.add(key)
+            if key not in seen:
+                seen.add(key)
                 unique_docs.append(d)
 
+        pref = (pref_lang or active_lang).lower()
+        act = (active_lang or pref).lower()
         unique_docs.sort(
             key=lambda d: (
                 0 if (d.get("priority") or "primary").lower() == "primary" else 1,
-                0 if (d.get("language") or "").lower() == active_lang else (1 if (d.get("language") or "").lower() == pref_lang else 2),
+                0 if (d.get("language") or "").lower() == act else (1 if (d.get("language") or "").lower() == pref else 2),
                 0 if d.get("doc_type") == "resume" else 1,
             )
         )
+        return unique_docs
+
+    async def build_candidate_context(self, target_lang: str | None = None, compact: bool = False) -> str:
+        profile = await db.get_profile()
+        mp = profile.get("match_preferences") or {}
+        pref_lang = (profile.get("preferred_language") or "pt").lower()
+        active_lang = (target_lang or pref_lang).lower()
+        unique_docs = [] if compact else await self._get_ordered_unique_docs(active_lang, pref_lang)
 
         loc_map = profile.get("localized") or {}
         lang_bucket = loc_map.get(active_lang) or loc_map.get(pref_lang) or {}
@@ -462,15 +468,26 @@ class AIEngine:
             f"T-Letter Style Guide:\n{eff_t_letters}",
         ]
         if mp:
-            parts.append(
-                "Personal Positioning, Culture & Matching Preferences:\n"
-                f"- Core Skills & Domains: {mp.get('skills', '')}\n"
-                f"- Preferred Industries / Sectors: {mp.get('industries', '')}\n"
-                f"- Target Seniority: {mp.get('seniority', 'Any')}\n"
-                f"- Culture, Values & Work Style: {mp.get('culture_values', '')}\n"
-                f"- Personal Positioning / What I'm Looking For: {mp.get('personal_positioning', '')}\n"
-                f"- Dealbreakers / Avoid: {mp.get('dealbreakers', '')}"
-            )
+            pref_lines = []
+            if (mp.get("area_of_expertise") or "").strip():
+                pref_lines.append(f"- Area of Expertise: {mp['area_of_expertise'].strip()}")
+            if (mp.get("preferred_companies") or "").strip():
+                pref_lines.append(f"- Preferred Companies (boost when matched): {mp['preferred_companies'].strip()}")
+            if (mp.get("skills") or "").strip():
+                pref_lines.append(f"- Core Skills & Domains: {mp['skills'].strip()}")
+            if (mp.get("industries") or "").strip():
+                pref_lines.append(f"- Preferred Industries / Sectors: {mp['industries'].strip()}")
+            sen = (mp.get("seniority") or "").strip()
+            if sen and sen.lower() not in ("any", "any seniority"):
+                pref_lines.append(f"- Target Seniority: {sen}")
+            if (mp.get("culture_values") or "").strip():
+                pref_lines.append(f"- Culture, Values & Work Style: {mp['culture_values'].strip()}")
+            if (mp.get("personal_positioning") or "").strip():
+                pref_lines.append(f"- Personal Positioning / What I'm Looking For: {mp['personal_positioning'].strip()}")
+            if (mp.get("dealbreakers") or "").strip():
+                pref_lines.append(f"- Dealbreakers / Avoid: {mp['dealbreakers'].strip()}")
+            if pref_lines:
+                parts.append("Personal Positioning, Culture & Matching Preferences:\n" + "\n".join(pref_lines))
         for doc in unique_docs:
             text = (doc.get("extracted_text") or "").strip()
             if text:
@@ -508,7 +525,7 @@ class AIEngine:
                 "is_international": fallback_intl,
                 "match_score": score,
                 "priority_tier": tier,
-                "match_reason": "Heuristic match (add your Gemini API key in Settings for deep semantic AI matching).",
+                "match_reason": "Heuristic match (configure an AI provider or local Ollama in Settings for semantic AI matching).",
                 "missing_skills": "",
             }
 
@@ -523,18 +540,38 @@ class AIEngine:
         u_cur = profile.get("salary_currency") or "BRL"
         u_per = profile.get("salary_period") or "monthly"
 
+        active_pref_lines: list[str] = []
+        if (mp.get("area_of_expertise") or "").strip():
+            active_pref_lines.append(f"- Area of Expertise: {mp['area_of_expertise'].strip()}")
+        if (mp.get("preferred_companies") or "").strip():
+            active_pref_lines.append(f"- Preferred Companies (give a +10 to +15 score boost if matched, do NOT penalize other good companies): {mp['preferred_companies'].strip()}")
+        if (mp.get("skills") or "").strip():
+            active_pref_lines.append(f"- Highlighted Skills & Domains: {mp['skills'].strip()}")
+        if (mp.get("industries") or "").strip():
+            active_pref_lines.append(f"- Preferred Industries: {mp['industries'].strip()}")
+        sen_val = (mp.get("seniority") or "").strip()
+        if sen_val and sen_val.lower() not in ("any", "any seniority"):
+            active_pref_lines.append(f"- Target Seniority: {sen_val}")
+        if (mp.get("culture_values") or "").strip():
+            active_pref_lines.append(f"- Culture & Work Style: {mp['culture_values'].strip()}")
+        if (mp.get("personal_positioning") or "").strip():
+            active_pref_lines.append(f"- Personal Positioning / Career Intent: {mp['personal_positioning'].strip()}")
+        if (mp.get("dealbreakers") or "").strip():
+            active_pref_lines.append(f"- Dealbreakers / Exclude: {mp['dealbreakers'].strip()}")
+
+        pref_block = (
+            "\n".join(active_pref_lines)
+            if active_pref_lines
+            else "- No extra preference filters set — evaluate broadly based strictly on the candidate's CV/profile without artificial narrowing."
+        )
+
         prompt = f"""You are an executive career advisor evaluating a job posting for {cand_name} with BOTH technical rigor AND a human/cultural fit lens.
 
 CANDIDATE PROFILE:
 {context}
 
-HUMAN FIT, SKILLS & CULTURE PREFERENCES:
-- Highlighted Skills & Domains: {mp.get('skills', '')}
-- Preferred Industries: {mp.get('industries', '')}
-- Target Seniority: {mp.get('seniority', 'Any')}
-- Culture & Work Style: {mp.get('culture_values', '')}
-- Personal Positioning / Career Intent: {mp.get('personal_positioning', '')}
-- Dealbreakers / Exclude: {mp.get('dealbreakers', '')}
+ACTIVE PREFERENCES (ONLY apply criteria listed here — any omitted/blank preference MUST NOT narrow or penalize the job):
+{pref_block}
 
 CANDIDATE SALARY RANGE PREFERENCE:
 Min: {u_min} {u_cur}/{u_per}, Max: {u_max} {u_cur}/{u_per} (0 means not specified yet).
@@ -629,7 +666,7 @@ Return ONLY a valid JSON object with these exact keys:
                 "is_international": fallback_intl,
                 "match_score": 50 if tier < 5 else 20,
                 "priority_tier": tier,
-                "match_reason": f"Fallback analysis (Gemini error: {exc})",
+                "match_reason": f"Fallback analysis (AI error: {exc})",
                 "missing_skills": "",
                 "estimated_salary_min": 0,
                 "estimated_salary_avg": 0,
@@ -820,26 +857,9 @@ Return ONLY a valid JSON object:
         if not await self.has_any_provider():
             raise RuntimeError("No AI provider API key is configured. Add one in Settings first.")
 
-        docs = await db.list_documents(include_text=True)
-        if not docs:
+        unique_docs = await self._get_ordered_unique_docs(lang)
+        if not unique_docs:
             raise RuntimeError("No uploaded documents found. Upload your CV or work history files first.")
-
-        # Deduplicate & prioritize documents matching requested language
-        seen: set[str] = set()
-        unique_docs = []
-        for d in docs:
-            key = f"{d['language']}:{d['filename']}"
-            if key not in seen:
-                seen.add(key)
-                unique_docs.append(d)
-
-        unique_docs.sort(
-            key=lambda d: (
-                0 if (d.get("priority") or "primary").lower() == "primary" else 1,
-                0 if (d.get("language") or "").lower() == lang else 1,
-                0 if d.get("doc_type") == "resume" else 1,
-            )
-        )
 
         doc_blocks = []
         for d in unique_docs:
@@ -889,25 +909,9 @@ Return ONLY a valid JSON object:
     async def _load_uploaded_docs_only(self, language: str = "pt") -> tuple[str, list[str]]:
         """Return (formatted_text, filenames) strictly from uploaded documents in Profile & CVs."""
         lang = "en" if (language or "pt").lower() == "en" else "pt"
-        docs = await db.list_documents(include_text=True)
-        if not docs:
+        unique_docs = await self._get_ordered_unique_docs(lang)
+        if not unique_docs:
             raise RuntimeError("No uploaded documents found. Upload your CV / work history files in 'Profile & CVs' first.")
-
-        seen: set[str] = set()
-        unique_docs = []
-        for d in docs:
-            key = f"{d['language']}:{d['filename']}"
-            if key not in seen:
-                seen.add(key)
-                unique_docs.append(d)
-
-        unique_docs.sort(
-            key=lambda d: (
-                0 if (d.get("priority") or "primary").lower() == "primary" else 1,
-                0 if (d.get("language") or "").lower() == lang else 1,
-                0 if d.get("doc_type") == "resume" else 1,
-            )
-        )
 
         blocks = []
         filenames = []

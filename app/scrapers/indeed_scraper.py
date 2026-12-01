@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from typing import Any
 from urllib.parse import urlencode
 
@@ -21,19 +20,20 @@ async def search_indeed_jobs(
     page = await browser_manager.get_active_page(bring_to_front=False)
     saved_ids: list[int] = []
 
-    br_locations = [l for l in locations if any(k in l.lower() for k in ("são paulo", "sao paulo", "cotia", "brazil", "brasil"))]
-    if not br_locations:
-        br_locations = ["São Paulo, SP"]
-    has_intl = any(
-        not any(k in l.lower() for k in ("são paulo", "sao paulo", "cotia", "brazil", "brasil"))
-        for l in locations
-    )
-
-    search_targets: list[tuple[str, str, bool]] = [
-        ("https://br.indeed.com", loc, False) for loc in br_locations[:2]
-    ]
-    if has_intl:
-        search_targets.append(("https://www.indeed.com", "Remote", True))
+    clean_locs = [l for l in locations if l.strip()]
+    if not clean_locs:
+        search_targets: list[tuple[str, str, bool]] = [("https://br.indeed.com", "", False)]
+    else:
+        br_locations = [l for l in clean_locs if any(k in l.lower() for k in ("são paulo", "sao paulo", "brazil", "brasil"))]
+        has_intl = any(
+            not any(k in l.lower() for k in ("são paulo", "sao paulo", "brazil", "brasil"))
+            for l in clean_locs
+        )
+        search_targets = [("https://br.indeed.com", loc, False) for loc in br_locations[:2]]
+        if has_intl:
+            search_targets.append(("https://www.indeed.com", "Remote", True))
+        if not search_targets:
+            search_targets.append(("https://br.indeed.com", "", False))
 
     for kw in keywords:
         if browser_manager.search_limit_reached():
@@ -41,13 +41,17 @@ async def search_indeed_jobs(
         for base_url, loc, is_intl in search_targets:
             if browser_manager.search_limit_reached():
                 break
-            params = {"q": kw, "l": loc}
+            params: dict[str, str] = {}
+            if kw:
+                params["q"] = kw
+            if loc:
+                params["l"] = loc
             if is_intl:
                 params["sc"] = "0kf:attr(DSQF7);"
-            url = f"{base_url}/jobs?{urlencode(params)}"
+            url = f"{base_url}/jobs?{urlencode(params)}" if params else f"{base_url}/jobs"
             label = "Indeed (Intl Remote)" if is_intl else "Indeed Brazil"
-            await browser_manager.update_search_progress(current_platform=label, current_query=f"'{kw}' ({loc})")
-            await browser_manager.log(f"{label} search: '{kw}' in '{loc}'...")
+            await browser_manager.update_search_progress(current_platform=label, current_query=f"'{kw or 'All'}' ({loc or 'Any location'})")
+            await browser_manager.log(f"{label} search: '{kw or 'All'}' in '{loc or 'Any location'}'...")
             try:
                 await page.goto(url, wait_until="domcontentloaded", timeout=45000)
                 await asyncio.sleep(2.5)

@@ -104,9 +104,9 @@ class AutofillPayload(BaseModel):
 
 class SearchPayload(BaseModel):
     sources: list[str] = ["linkedin", "indeed", "glassdoor", "ziprecruiter", "remotive"]
-    keywords: list[str] = ["Product Manager", "Engineering Manager", "Tech Manager", "IT Business Partner"]
-    locations: list[str] = ["São Paulo, Brazil", "Cotia, São Paulo, Brazil", "Europe", "United States"]
-    work_modes: list[str] = ["hybrid", "remote"]
+    keywords: list[str] = []
+    locations: list[str] = []
+    work_modes: list[str] = []
     easy_apply_only: bool = False
     max_per_query: int = 10
     max_total_results: int = 50
@@ -222,7 +222,7 @@ async def get_settings():
         try:
             import httpx
 
-            r = httpx.get(f"{ollama_url.rstrip('/')}/api/tags", timeout=0.8)
+            r = await asyncio.to_thread(httpx.get, f"{ollama_url.rstrip('/')}/api/tags", timeout=0.8)
             ollama_ready = r.status_code == 200 and len(r.json().get("models", [])) > 0
         except Exception:
             ollama_ready = False
@@ -316,7 +316,7 @@ async def setup_local_ollama():
     # 1. Start Ollama server if not already listening
     running = False
     try:
-        r = httpx.get(f"{base_url}/api/tags", timeout=2.5)
+        r = await asyncio.to_thread(httpx.get, f"{base_url}/api/tags", timeout=2.5)
         running = r.status_code == 200
     except Exception:
         running = False
@@ -332,7 +332,7 @@ async def setup_local_ollama():
         for _ in range(15):
             await asyncio.sleep(0.5)
             try:
-                r = httpx.get(f"{base_url}/api/tags", timeout=2.0)
+                r = await asyncio.to_thread(httpx.get, f"{base_url}/api/tags", timeout=2.0)
                 if r.status_code == 200:
                     running = True
                     break
@@ -343,7 +343,7 @@ async def setup_local_ollama():
         raise HTTPException(status_code=500, detail="Could not start local Ollama server on http://127.0.0.1:11434.")
 
     # 2. Check installed models
-    tags_resp = httpx.get(f"{base_url}/api/tags", timeout=5.0)
+    tags_resp = await asyncio.to_thread(httpx.get, f"{base_url}/api/tags", timeout=5.0)
     installed = {m.get("name", "") for m in tags_resp.json().get("models", [])}
     recommended = ["qwen2.5:7b", "gemma3:12b"]
     missing = [m for m in recommended if m not in installed]
@@ -784,18 +784,41 @@ async def start_search(payload: SearchPayload):
         await browser_manager.start_search_progress(max_total=cap, max_seconds=300)
         await browser_manager.emit("runner_state", runner_state)
         try:
+            mp = payload.match_preferences or {}
+
+            def _split_semi(raw: Any) -> list[str]:
+                return [s.strip() for s in str(raw or "").split(";") if s.strip()]
+
             keywords = [k.strip() for k in payload.keywords if k.strip()]
-            if payload.include_skills_in_search and payload.match_preferences:
-                extra_skills = [
-                    s.strip()
-                    for s in str(payload.match_preferences.get("skills", "")).split(",")
-                    if s.strip()
-                ][:4]
-                for sk in extra_skills:
+            expertise_terms = _split_semi(mp.get("area_of_expertise"))
+            preferred_companies = _split_semi(mp.get("preferred_companies"))
+            skill_terms = _split_semi(mp.get("skills"))
+
+            # Broaden search with Area of Expertise terms when provided
+            for area in expertise_terms[:4]:
+                if area.lower() not in {k.lower() for k in keywords}:
+                    keywords.append(area)
+
+            if payload.include_skills_in_search and skill_terms:
+                for sk in skill_terms[:4]:
                     if sk.lower() not in {k.lower() for k in keywords}:
                         keywords.append(sk)
-            locations = [l.strip() for l in payload.locations if l.strip()]
-            # LinkedIn is always searched first, followed by secondary platforms (capped at 100 results total)
+
+            # Add targeted Preferred Company queries (boosts discovery without excluding other companies)
+            if preferred_companies:
+                base_kw = keywords[0] if keywords else ""
+                for comp in preferred_companies[:4]:
+                    comp_query = f"{base_kw} {comp}".strip() if base_kw else comp
+                    if comp_query.lower() not in {k.lower() for k in keywords}:
+                        keywords.append(comp_query)
+
+            # If ALL keyword/expertise/company boxes are empty, never narrow — run an open broad search
+            if not keywords:
+                keywords = [""]
+
+            # If Locations box is empty, pass [""] so scrapers don't restrict location
+            locations = [l.strip() for l in payload.locations if l.strip()] or [""]
+            # LinkedIn is always searched first, followed by secondary platforms (capped at 50 results / 5 min)
             if "linkedin" in payload.sources and not browser_manager.search_limit_reached():
                 await search_linkedin_jobs(
                     keywords=keywords,

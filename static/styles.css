@@ -139,7 +139,47 @@ input[type="text"], input[type="password"], input[type="url"], input[type="numbe
   font-size: 0.9rem;
   font-family: inherit;
 }
-textarea { min-height: 95px; resize: vertical; }
+textarea { min-height: 54px; resize: both; max-width: 100%; }
+
+/* Autocomplete Dropdown (Preferred Companies) */
+.autocomplete-wrap {
+  position: relative;
+}
+.autocomplete-menu {
+  display: none;
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 60;
+  background: var(--surface-2);
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  max-height: 220px;
+  overflow-y: auto;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
+}
+.autocomplete-menu.open {
+  display: block;
+}
+.autocomplete-item {
+  padding: 8px 12px;
+  font-size: 0.88rem;
+  color: var(--text);
+  cursor: pointer;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.autocomplete-item:hover,
+.autocomplete-item.active {
+  background: rgba(79, 140, 255, 0.22);
+  color: #fff;
+}
+.autocomplete-hint {
+  font-size: 0.72rem;
+  color: var(--muted);
+}
 
 .btn {
   background: var(--accent);

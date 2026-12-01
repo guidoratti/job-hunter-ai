@@ -707,6 +707,8 @@ BLANK_PROFILE = {
     "salary_period": "monthly",
     "notice_period": "",
     "match_preferences": {
+        "area_of_expertise": "",
+        "preferred_companies": "",
         "skills": "",
         "industries": "",
         "seniority": "Any Seniority",

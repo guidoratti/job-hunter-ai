@@ -58,12 +58,24 @@
         <h3>1. Search &amp; Match Jobs</h3>
         <div class="grid-2">
           <div>
-            <label>Target Job Titles / Keywords (comma-separated)</label>
-            <textarea id="searchKeywords" style="min-height:46px; resize:both;">Product Manager, Engineering Manager, Tech Manager</textarea>
+            <label>Target Job Titles / Keywords (separated by <code>;</code>)</label>
+            <textarea id="searchKeywords" style="min-height:46px; resize:both; max-width:100%;" placeholder="e.g., Product Manager; Engineering Manager; Tech Manager (leave blank for broad search)">Product Manager; Engineering Manager; Tech Manager</textarea>
           </div>
           <div>
-            <label>Locations (Local Hybrid → Local Remote → International Remote)</label>
-            <textarea id="searchLocations" style="min-height:46px; resize:both;">São Paulo, Brazil; Remote; Europe; United States</textarea>
+            <label>Locations (separated by <code>;</code> — leave blank for any location)</label>
+            <textarea id="searchLocations" style="min-height:46px; resize:both; max-width:100%;" placeholder="e.g., São Paulo, Brazil; Remote; Europe; United States">São Paulo, Brazil; Remote; Europe; United States</textarea>
+          </div>
+        </div>
+
+        <div class="grid-2" style="margin-top:10px;">
+          <div>
+            <label>Area of Expertise (separated by <code>;</code> — broadens search)</label>
+            <textarea id="prefExpertise" style="min-height:46px; resize:both; max-width:100%;" placeholder="e.g., Technology; Management; Business; Media (leave blank to not narrow)"></textarea>
+          </div>
+          <div class="autocomplete-wrap">
+            <label>Preferred Companies (auto-fill enabled, separated by <code>;</code>)</label>
+            <textarea id="prefCompanies" style="min-height:46px; resize:both; max-width:100%;" autocomplete="off" placeholder="Start typing a company (e.g., Micro...) — separated by &quot;;&quot; (leave blank for any company)"></textarea>
+            <div id="companySuggestMenu" class="autocomplete-menu" role="listbox"></div>
           </div>
         </div>
 
@@ -73,25 +85,25 @@
           </summary>
           <div class="grid-3" style="margin-top:12px;">
             <div>
-              <label>Core Skills &amp; Domains (comma-separated)</label>
-              <textarea id="prefSkills" style="min-height:56px; resize:both;" placeholder="e.g., ITBP, Agile, Lean Six Sigma, Power BI, AI, Broadcast/Media"></textarea>
+              <label>Core Skills &amp; Domains (separated by <code>;</code>)</label>
+              <textarea id="prefSkills" style="min-height:56px; resize:both; max-width:100%;" placeholder="e.g., ITBP; Agile; Lean Six Sigma; Power BI; AI; Broadcast/Media"></textarea>
             </div>
             <div>
-              <label>Preferred Industries / Sectors</label>
-              <textarea id="prefIndustries" style="min-height:56px; resize:both;" placeholder="e.g., Media, Tech/SaaS, Education, Finance, Gaming"></textarea>
+              <label>Preferred Industries / Sectors (separated by <code>;</code>)</label>
+              <textarea id="prefIndustries" style="min-height:56px; resize:both; max-width:100%;" placeholder="e.g., Media; Tech/SaaS; Education; Finance; Gaming"></textarea>
             </div>
             <div>
               <label>Target Seniority (multi-select)</label>
               <div id="seniorityDropdown" class="multi-select">
                 <button type="button" class="multi-select-trigger" onclick="toggleSeniorityMenu(event)">
-                  <span id="seniorityDisplay">Manager / Head</span>
+                  <span id="seniorityDisplay">Any Seniority</span>
                   <span style="color:var(--muted);">▾</span>
                 </button>
                 <div class="multi-select-menu">
-                  <label class="multi-select-option"><input type="checkbox" name="prefSeniorityOpt" value="Any Seniority" onchange="onSeniorityChange(this)" /> Any Seniority</label>
+                  <label class="multi-select-option"><input type="checkbox" name="prefSeniorityOpt" value="Any Seniority" onchange="onSeniorityChange(this)" checked /> Any Seniority</label>
                   <label class="multi-select-option"><input type="checkbox" name="prefSeniorityOpt" value="Analyst / Coordinator" onchange="onSeniorityChange(this)" /> Analyst / Coordinator</label>
                   <label class="multi-select-option"><input type="checkbox" name="prefSeniorityOpt" value="Senior / Lead" onchange="onSeniorityChange(this)" /> Senior / Lead</label>
-                  <label class="multi-select-option"><input type="checkbox" name="prefSeniorityOpt" value="Manager / Head" onchange="onSeniorityChange(this)" checked /> Manager / Head</label>
+                  <label class="multi-select-option"><input type="checkbox" name="prefSeniorityOpt" value="Manager / Head" onchange="onSeniorityChange(this)" /> Manager / Head</label>
                   <label class="multi-select-option"><input type="checkbox" name="prefSeniorityOpt" value="Executive / Director" onchange="onSeniorityChange(this)" /> Executive / Director</label>
                 </div>
               </div>
@@ -99,18 +111,18 @@
           </div>
           <div class="grid-2" style="margin-top:10px;">
             <div>
-              <label>Company Culture, Values &amp; Work Style</label>
-              <textarea id="prefCulture" style="min-height:68px; resize:both;" placeholder="e.g., Humanized leadership, high autonomy, data-driven, collaborative squads, openness to AI &amp; innovation"></textarea>
+              <label>Company Culture, Values &amp; Work Style (separated by <code>;</code>)</label>
+              <textarea id="prefCulture" style="min-height:68px; resize:both; max-width:100%;" placeholder="e.g., Humanized leadership; high autonomy; data-driven; collaborative squads; openness to AI"></textarea>
             </div>
             <div>
-              <label>Personal Positioning / What I'm Really Looking For</label>
-              <textarea id="prefPositioning" style="min-height:68px; resize:both;" placeholder="Describe the human angle: your mission, the kind of team/impact you want, and how you like to work"></textarea>
+              <label>Personal Positioning / What I'm Really Looking For (separated by <code>;</code>)</label>
+              <textarea id="prefPositioning" style="min-height:68px; resize:both; max-width:100%;" placeholder="Describe the human angle: your mission; the kind of team/impact you want; how you like to work"></textarea>
             </div>
           </div>
           <div class="grid-2" style="margin-top:10px; align-items:end;">
             <div>
-              <label>Dealbreakers / Red Flags to Avoid (comma-separated)</label>
-              <textarea id="prefDealbreakers" style="min-height:56px; resize:both;" placeholder="e.g., 100% hands-on coding, cold sales, junior level, mandatory relocation"></textarea>
+              <label>Dealbreakers / Red Flags to Avoid (separated by <code>;</code>)</label>
+              <textarea id="prefDealbreakers" style="min-height:56px; resize:both; max-width:100%;" placeholder="e.g., 100% hands-on coding; cold sales; junior level; mandatory relocation"></textarea>
             </div>
             <div class="row" style="justify-content:flex-end;">
               <label style="display:inline-flex; align-items:center; gap:6px; margin:0; color:var(--text);" title="Also run job board searches using your top Core Skills in addition to Job Titles">
@@ -327,7 +339,7 @@
           <div><label>Target Salary — Maximum</label><input type="number" id="profSalaryMax" placeholder="e.g. 28000" min="0" step="500" /></div>
         </div>
         <p style="font-size:0.8rem; color:var(--muted); margin:8px 0 0;">
-          💡 Gemini estimates the market average salary for each job, marks whether it is <strong>In Range</strong>, <strong>Above Range</strong>, or <strong>Below Range</strong> on your dashboard, and automatically uses the role's market average (never below your minimum) when forms ask for salary expectation.
+          💡 The AI estimates the market average salary for each job, marks whether it is <strong>In Range</strong>, <strong>Above Range</strong>, or <strong>Below Range</strong> on your dashboard, and automatically uses your target salary average when forms ask for salary expectation.
         </p>
         <div style="margin-top:12px;">
           <label>Executive Summary</label>

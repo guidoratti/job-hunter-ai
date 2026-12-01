@@ -24,12 +24,13 @@ async def search_glassdoor_jobs(
     page = await browser_manager.get_active_page(bring_to_front=False)
     saved_ids: list[int] = []
 
+    clean_locs = [l for l in locations if l.strip()]
     has_intl = any(
-        not any(k in l.lower() for k in ("são paulo", "sao paulo", "cotia", "brazil", "brasil"))
-        for l in locations
+        not any(k in l.lower() for k in ("são paulo", "sao paulo", "brazil", "brasil"))
+        for l in clean_locs
     )
 
-    targets = [("https://www.glassdoor.com.br/Job/jobs.htm", "São Paulo, Brasil", False)]
+    targets = [("https://www.glassdoor.com.br/Job/jobs.htm", clean_locs[0] if clean_locs else "", False)]
     if has_intl:
         targets.append(("https://www.glassdoor.com/Job/jobs.htm", "Remote (International)", True))
 

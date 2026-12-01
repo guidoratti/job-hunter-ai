@@ -6,7 +6,6 @@ import asyncio
 from typing import Any
 
 from app import database as db
-from app.ai_engine import ai_engine
 from app.appliers.form_filler import (
     detect_login_or_roadblock,
     fill_visible_form_fields,

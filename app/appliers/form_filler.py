@@ -160,7 +160,7 @@ def select_salary_option(
         median_opt = sorted(finite_vals)[len(finite_vals) // 2]
         if period == "monthly" and (any(k in q_low for k in ("annual", "anual", "per year", "ao ano")) or (target < 35000 and median_opt > 50000)):
             target *= 12.0
-        elif period == "annual" and (any(k in q_low for k in ("mensal", "monthly", "por mês", "por mes", "clt")) or (target > 50000 and median_opt < 35000)):
+        elif period in ("yearly", "annual") and (any(k in q_low for k in ("mensal", "monthly", "por mês", "por mes", "clt")) or (target > 50000 and median_opt < 35000)):
             target /= 12.0
 
     # 1. Prefer exact bracket match (low <= target <= high)

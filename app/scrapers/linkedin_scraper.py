@@ -26,9 +26,9 @@ async def search_linkedin_jobs(
     page = await browser_manager.get_active_page()
     saved_ids: list[int] = []
 
-    # Map work modes to LinkedIn f_WT codes: 1=On-site, 2=Remote, 3=Hybrid
+    # Map work modes to LinkedIn f_WT codes: 1=On-site, 2=Remote, 3=Hybrid (empty = no restriction)
     wt_map = {"onsite": "1", "remote": "2", "hybrid": "3"}
-    wt_codes = [wt_map[m] for m in (work_modes or ["hybrid", "remote"]) if m in wt_map]
+    wt_codes = [wt_map[m] for m in (work_modes or []) if m in wt_map]
 
     for kw in keywords:
         if browser_manager.search_limit_reached():
@@ -38,18 +38,19 @@ async def search_linkedin_jobs(
                 break
             await browser_manager.update_search_progress(
                 current_platform="LinkedIn",
-                current_query=f"'{kw}' ({loc})",
+                current_query=f"'{kw or 'All'}' ({loc or 'Any location'})",
             )
-            params: dict[str, str] = {
-                "keywords": kw,
-                "location": loc,
-                "sortBy": "R",
-            }
-            # For international searches, enforce Remote only (f_WT=2)
-            loc_low = loc.lower()
-            is_brazil_query = any(k in loc_low for k in ("brazil", "brasil", "são paulo", "sao paulo", "cotia"))
-            if not is_brazil_query:
-                params["f_WT"] = "2"
+            params: dict[str, str] = {"sortBy": "R"}
+            if kw:
+                params["keywords"] = kw
+            if loc:
+                params["location"] = loc
+                loc_low = loc.lower()
+                is_local_br = any(k in loc_low for k in ("brazil", "brasil", "são paulo", "sao paulo"))
+                if not is_local_br and loc_low not in ("remote", "remoto"):
+                    params["f_WT"] = "2"
+                elif wt_codes:
+                    params["f_WT"] = ",".join(wt_codes)
             elif wt_codes:
                 params["f_WT"] = ",".join(wt_codes)
 

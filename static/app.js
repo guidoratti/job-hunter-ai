@@ -81,10 +81,10 @@ function pickRandomTagline() {
 }
 
 const TIER_LABELS = {
-  1: "P1: SP/Cotia Hybrid",
-  2: "P2: Brazil Remote",
+  1: "P1: Local Hybrid",
+  2: "P2: Local Remote",
   3: "P3: Intl Remote",
-  4: "P4: SP On-site / Other",
+  4: "P4: Local On-site / Other",
   5: "P5: Low Location Fit",
 };
 
@@ -411,7 +411,7 @@ function setSelectedSeniorities(valueStr) {
   const isAny = !raw || raw === "any" || raw === "any seniority";
   const chosen = new Set(
     raw
-      .split(",")
+      .split(/[;,]/)
       .map((s) => s.trim())
       .filter(Boolean)
   );
@@ -467,14 +467,164 @@ function populateSearchOptions(opts) {
   }
 }
 
+function splitSemicolonList(raw) {
+  return String(raw || "")
+    .split(";")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+const KNOWN_COMPANIES = [
+  "Microsoft", "Google", "Amazon", "Apple", "Meta", "Netflix", "NVIDIA", "OpenAI", "Anthropic",
+  "Tesla", "SpaceX", "IBM", "Oracle", "SAP", "Salesforce", "Adobe", "Intel", "AMD", "Cisco",
+  "Dell", "HP", "Spotify", "Uber", "Airbnb", "Stripe", "Shopify", "Atlassian", "Datadog",
+  "Snowflake", "Databricks", "Cloudflare", "GitHub", "GitLab", "LinkedIn", "PayPal", "Visa",
+  "Mastercard", "Square", "Block", "Twilio", "HubSpot", "Zendesk", "ServiceNow", "Workday",
+  "Palantir", "Canva", "Figma", "Notion", "Miro", "Deel", "Remote", "Brex", "DoorDash",
+  "Electronic Arts", "Ubisoft", "Riot Games", "Epic Games", "Sony", "Samsung", "Siemens",
+  "Bosch", "Philips", "Disney", "Warner Bros. Discovery", "Paramount", "ESPN", "Comcast",
+  "Accenture", "Deloitte", "McKinsey", "BCG", "Bain & Company", "PwC", "EY", "KPMG",
+  "Capgemini", "Thoughtworks", "Globant", "CI&T", "Stefanini", "NTT DATA", "TCS", "Infosys",
+  "Nubank", "Itaú Unibanco", "Mercado Livre", "Globo", "iFood", "BTG Pactual", "XP Inc.",
+  "Stone", "PagBank", "Bradesco", "Santander", "Banco do Brasil", "Caixa", "C6 Bank", "Inter",
+  "PicPay", "Neon", "Will Bank", "Creditas", "SumUp", "B3", "TOTVS", "VTEX", "QuintoAndar",
+  "Loft", "Wellhub (Gympass)", "Wildlife Studios", "RD Station", "Sankhya", "Locaweb", "Gupy",
+  "UOL", "Magazine Luiza", "Via", "Americanas", "Natura", "Ambev", "Embraer", "Petrobras",
+  "Vale", "Gerdau", "WEG", "Suzano", "JBS", "BRF", "Vivo", "Claro", "TIM", "Localiza",
+  "RaiaDrogasil", "Dasa", "Rede D'Or", "Fleury", "Hospital Israelita Albert Einstein",
+  "Sírio-Libanês", "Cogna", "Yduqs", "Alura", "Hotmart", "Pipefy", "Conta Azul", "Omie",
+  "Zup Innovation", "Avenue Code", "BairesDev", "Encora", "Dextra", "Veeam", "Red Hat",
+];
+
+function bindCompanyAutocomplete() {
+  const input = document.getElementById("prefCompanies");
+  const menu = document.getElementById("companySuggestMenu");
+  if (!input || !menu) return;
+
+  let activeIdx = -1;
+  let currentMatches = [];
+
+  function getPool() {
+    const set = new Set(KNOWN_COMPANIES);
+    (jobsCache || []).forEach((j) => {
+      const c = (j.company || "").trim();
+      if (c && c.length >= 2 && c.length <= 60) set.add(c);
+    });
+    return Array.from(set);
+  }
+
+  function getCurrentTokenInfo() {
+    const val = input.value;
+    const pos = input.selectionStart ?? val.length;
+    const before = val.slice(0, pos);
+    const after = val.slice(pos);
+    const lastSemi = before.lastIndexOf(";");
+    const tokenStart = lastSemi + 1;
+    const nextSemi = after.indexOf(";");
+    const tokenEnd = nextSemi === -1 ? val.length : pos + nextSemi;
+    const token = val.slice(tokenStart, pos).trim();
+    const existing = new Set(splitSemicolonList(val).map((c) => c.toLowerCase()));
+    return { val, tokenStart, tokenEnd, token, existing };
+  }
+
+  function closeMenu() {
+    menu.classList.remove("open");
+    menu.innerHTML = "";
+    activeIdx = -1;
+    currentMatches = [];
+  }
+
+  function applySuggestion(companyName) {
+    const { val, tokenStart, tokenEnd } = getCurrentTokenInfo();
+    const prefix = val.slice(0, tokenStart);
+    const needsSpace = prefix.length > 0 && !prefix.endsWith(" ");
+    const rest = val.slice(tokenEnd).replace(/^\s*;?\s*/, "");
+    const inserted = `${prefix}${needsSpace ? " " : ""}${companyName}; `;
+    input.value = rest ? `${inserted}${rest}` : inserted;
+    const newPos = inserted.length;
+    input.focus();
+    input.setSelectionRange(newPos, newPos);
+    closeMenu();
+    scheduleAutoSaveAll();
+  }
+
+  function renderMenu() {
+    const { token, existing } = getCurrentTokenInfo();
+    if (token.length < 1) {
+      closeMenu();
+      return;
+    }
+    const q = token.toLowerCase();
+    const pool = getPool();
+    const prefixMatches = [];
+    const containsMatches = [];
+    for (const name of pool) {
+      const low = name.toLowerCase();
+      if (existing.has(low) && low !== q) continue;
+      if (low.startsWith(q)) prefixMatches.push(name);
+      else if (low.includes(q)) containsMatches.push(name);
+    }
+    currentMatches = [...prefixMatches.sort(), ...containsMatches.sort()].slice(0, 8);
+    if (!currentMatches.length) {
+      closeMenu();
+      return;
+    }
+    activeIdx = 0;
+    menu.innerHTML = currentMatches
+      .map(
+        (name, i) =>
+          `<div class="autocomplete-item${i === 0 ? " active" : ""}" data-idx="${i}" role="option">
+            <span>${escapeHtml(name)}</span>
+            <span class="autocomplete-hint">Tab / Click</span>
+          </div>`
+      )
+      .join("");
+    menu.classList.add("open");
+    menu.querySelectorAll(".autocomplete-item").forEach((el) => {
+      el.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        const idx = parseInt(el.dataset.idx || "0", 10);
+        if (currentMatches[idx]) applySuggestion(currentMatches[idx]);
+      });
+    });
+  }
+
+  input.addEventListener("input", renderMenu);
+  input.addEventListener("keydown", (e) => {
+    if (!menu.classList.contains("open") || !currentMatches.length) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      activeIdx = (activeIdx + 1) % currentMatches.length;
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      activeIdx = (activeIdx - 1 + currentMatches.length) % currentMatches.length;
+    } else if (e.key === "Tab" || e.key === "Enter") {
+      e.preventDefault();
+      applySuggestion(currentMatches[Math.max(0, activeIdx)]);
+      return;
+    } else if (e.key === "Escape") {
+      closeMenu();
+      return;
+    } else {
+      return;
+    }
+    menu.querySelectorAll(".autocomplete-item").forEach((el, i) => {
+      el.classList.toggle("active", i === activeIdx);
+    });
+  });
+  input.addEventListener("blur", () => setTimeout(closeMenu, 150));
+}
+
 function collectMatchPreferences() {
   const selectedSeniorities = getSelectedSeniorities();
   return {
     search_keywords: document.getElementById("searchKeywords")?.value ?? "",
     search_locations: document.getElementById("searchLocations")?.value ?? "",
+    area_of_expertise: document.getElementById("prefExpertise")?.value ?? "",
+    preferred_companies: document.getElementById("prefCompanies")?.value ?? "",
     skills: document.getElementById("prefSkills")?.value ?? "",
     industries: document.getElementById("prefIndustries")?.value ?? "",
-    seniority: selectedSeniorities.length ? selectedSeniorities.join(", ") : "Any Seniority",
+    seniority: selectedSeniorities.length ? selectedSeniorities.join("; ") : "Any Seniority",
     culture_values: document.getElementById("prefCulture")?.value ?? "",
     personal_positioning: document.getElementById("prefPositioning")?.value ?? "",
     dealbreakers: document.getElementById("prefDealbreakers")?.value ?? "",
@@ -490,13 +640,19 @@ function populateMatchPreferences(mp) {
   if (mp.search_locations !== undefined && document.getElementById("searchLocations")) {
     document.getElementById("searchLocations").value = mp.search_locations;
   }
+  if (mp.area_of_expertise !== undefined && document.getElementById("prefExpertise")) {
+    document.getElementById("prefExpertise").value = mp.area_of_expertise;
+  }
+  if (mp.preferred_companies !== undefined && document.getElementById("prefCompanies")) {
+    document.getElementById("prefCompanies").value = mp.preferred_companies;
+  }
   if (mp.skills !== undefined && document.getElementById("prefSkills")) {
     document.getElementById("prefSkills").value = mp.skills;
   }
   if (mp.industries !== undefined && document.getElementById("prefIndustries")) {
     document.getElementById("prefIndustries").value = mp.industries;
   }
-  setSelectedSeniorities(mp.seniority || "Manager / Head");
+  setSelectedSeniorities(mp.seniority || "Any Seniority");
   if (mp.culture_values !== undefined && document.getElementById("prefCulture")) {
     document.getElementById("prefCulture").value = mp.culture_values;
   }
@@ -556,6 +712,8 @@ function bindAutoSaveListeners() {
   const autoSaveIds = [
     "searchKeywords",
     "searchLocations",
+    "prefExpertise",
+    "prefCompanies",
     "prefSkills",
     "prefIndustries",
     "prefCulture",
@@ -660,8 +818,8 @@ async function startSearch() {
   if (document.getElementById("modeHybrid").checked) work_modes.push("hybrid");
   if (document.getElementById("modeRemote").checked) work_modes.push("remote");
 
-  const keywords = document.getElementById("searchKeywords").value.split(",").map((s) => s.trim()).filter(Boolean);
-  const locations = document.getElementById("searchLocations").value.split(";").map((s) => s.trim()).filter(Boolean);
+  const keywords = splitSemicolonList(document.getElementById("searchKeywords")?.value);
+  const locations = splitSemicolonList(document.getElementById("searchLocations")?.value);
 
   try {
     await api("/api/search", {
@@ -2098,6 +2256,7 @@ function escapeJs(s) {
 (async function init() {
   pickRandomTagline();
   bindAutoSaveListeners();
+  bindCompanyAutocomplete();
   connectSSE();
   await loadProfile();
   cvAnalysisLang = (profileCache.preferred_language || "pt").toLowerCase() === "en" ? "en" : "pt";
