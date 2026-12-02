@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Watchdog Stuck Screen Fixture</title>
+</head>
+<body>
+  <main>
+    <form id="stuck-form">
+      <h2>Unreachable Backend Step</h2>
+      <p>Clicking Continue intentionally does nothing so the Watchdog must trigger after 3 attempts.</p>
+      <button type="button" id="stuck-next">Continue</button>
+    </form>
+  </main>
+  <script>
+    window.__clickCount = 0;
+    document.getElementById('stuck-next').addEventListener('click', () => {
+      window.__clickCount += 1;
+    });
+  </script>
+</body>
+</html>

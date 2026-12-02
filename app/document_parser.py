@@ -89,7 +89,7 @@ def extract_contact_info_from_text(text: str) -> dict[str, str]:
             result["address_number"] = m_en_addr.group(1).strip()
             result["address_street"] = m_en_addr.group(2).strip(" ,.-")
 
-    # 6. City / State / Country (e.g. "São Paulo - SP", "São Paulo, SP, Brasil", "Cotia, SP")
+    # 6. City / State / Country (e.g. "São Paulo - SP", "São Paulo, SP, Brasil", "Campinas, SP")
     for ln in lines[:12]:
         m_br_loc = re.search(
             r"\b([A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ]+(?:\s+(?:de|da|do|das|dos|e|[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ]+)){0,3})\s*[-,/]\s*([A-Z]{2})\b",

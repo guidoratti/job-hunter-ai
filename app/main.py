@@ -52,6 +52,13 @@ runner_state: dict[str, Any] = {
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await db.init_db()
+    # Recover any jobs left stuck in 'applying' from an interrupted/restarted session
+    try:
+        stale_jobs = await db.list_jobs(status="applying")
+        for sj in stale_jobs:
+            await db.update_job(sj["id"], status="new", status_note="Recovered from interrupted session.")
+    except Exception:
+        pass
     yield
     await browser_manager.close()
 
@@ -765,8 +772,9 @@ async def resolve_roadblock(payload: RoadblockDecisionPayload):
 
 @app.post("/api/browser/fill-now")
 async def fill_current_browser_form():
-    """Immediately upload matching CV and fill all visible form fields on the active browser tab."""
-    from app.appliers.form_filler import fill_visible_form_fields, upload_matching_resume
+    """Immediately upload matching CV and fill all visible form fields across active frames & Shadow DOM."""
+    from app.appliers.dom_utils import get_active_form_targets
+    from app.appliers.form_filler import fill_visible_form_fields, try_click_agreement_choices, upload_matching_resume
 
     try:
         page = await browser_manager.get_active_page(bring_to_front=True)
@@ -784,7 +792,15 @@ async def fill_current_browser_form():
                 "is_international": False,
             }
         cv_ok = await upload_matching_resume(page, job)
-        filled_count, missing = await fill_visible_form_fields(page, job)
+        filled_count = 0
+        missing: list[str] = []
+        for tgt in reversed(get_active_form_targets(page)):
+            await try_click_agreement_choices(tgt, job_id=job.get("id"))
+            f_cnt, m_fields = await fill_visible_form_fields(tgt, job)
+            filled_count += f_cnt
+            for mf in m_fields:
+                if mf not in missing:
+                    missing.append(mf)
         msg = f"Filled {filled_count} field(s){' + uploaded CV' if cv_ok else ''}."
         if missing:
             msg += f" Remaining for you: {', '.join(missing[:5])}."
@@ -1009,13 +1025,13 @@ async def start_apply(payload: ApplyPayload):
 
     if payload.job_ids:
         jobs = [await db.get_job(jid) for jid in payload.job_ids]
-        jobs = [j for j in jobs if j is not None]
+        jobs = [j for j in jobs if j is not None and j["status"] != "applied"]
     else:
         all_jobs = await db.list_jobs()
-        jobs = [j for j in all_jobs if j["selected"] == 1 and j["status"] in ("new", "needs_action", "failed")]
+        jobs = [j for j in all_jobs if j["selected"] == 1 and j["status"] != "applied"]
 
     if not jobs:
-        raise HTTPException(status_code=400, detail="No selected jobs to apply for.")
+        raise HTTPException(status_code=400, detail="No selected pending jobs to apply for.")
 
     async def _run_apply():
         runner_state["applying"] = True
@@ -1032,7 +1048,9 @@ async def start_apply(payload: ApplyPayload):
                     else:
                         result = await apply_external_job(job, auto_submit=payload.auto_submit)
 
-                    if result == "abort":
+                    if result == "applied":
+                        await db.update_job(job["id"], selected=0)
+                    elif result == "abort":
                         await db.update_job(job["id"], status="new", status_note="Run aborted by user.")
                         await browser_manager.log("Application batch aborted by user.", level="warning")
                         break

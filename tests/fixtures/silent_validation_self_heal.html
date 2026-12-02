@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <title>Silent Validation Self-Healing Fixture</title>
+  <style>.hidden { display: none; } .error-message { color: red; }</style>
+</head>
+<body>
+  <main>
+    <form id="heal-form">
+      <h2>Experiência Profissional</h2>
+      <div class="form-group">
+        <label for="years-exp">Anos de experiência em Gestão de Produtos *</label>
+        <input id="years-exp" name="years_exp" type="text" value="dez anos" required />
+        <div id="years-err" role="alert" class="error-message hidden">Digite apenas números inteiros (ex: 10)</div>
+      </div>
+      <button type="submit" id="btn-next">Próximo</button>
+    </form>
+
+    <section id="done" class="hidden">
+      <h2>Candidatura enviada</h2>
+    </section>
+  </main>
+
+  <script>
+    const form = document.getElementById('heal-form');
+    const inp = document.getElementById('years-exp');
+    const err = document.getElementById('years-err');
+
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const v = inp.value.trim();
+      if (!/^\d+$/.test(v)) {
+        inp.setAttribute('aria-invalid', 'true');
+        inp.setAttribute('aria-errormessage', 'years-err');
+        err.classList.remove('hidden');
+        return;
+      }
+      inp.removeAttribute('aria-invalid');
+      err.classList.add('hidden');
+      form.classList.add('hidden');
+      document.getElementById('done').classList.remove('hidden');
+    });
+  </script>
+</body>
+</html>

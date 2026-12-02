@@ -13,6 +13,7 @@ class BrowserManager:
     def __init__(self) -> None:
         self._playwright = None
         self._context = None
+        self._active_page = None
         self._lock = asyncio.Lock()
 
         # Roadblock coordination
@@ -212,17 +213,32 @@ class BrowserManager:
         await self._set_window_state("minimized")
         return {"visible": False}
 
+    def set_active_page(self, page) -> None:
+        """Pin the currently active automation tab so show_browser() and fill-now stay on it."""
+        if page is not None:
+            try:
+                if not page.is_closed():
+                    self._active_page = page
+            except Exception:
+                pass
+
     async def get_active_page(self, bring_to_front: bool = False):
         ctx = await self.ensure_browser()
         try:
             pages = [p for p in ctx.pages if not p.is_closed()]
-            page = pages[0] if pages else await ctx.new_page()
+            if self._active_page is not None and self._active_page in pages and not self._active_page.is_closed():
+                page = self._active_page
+            else:
+                page = pages[-1] if pages else await ctx.new_page()
+                self._active_page = page
         except Exception:
             # Browser window was closed manually by the user; relaunch cleanly
             self._context = None
+            self._active_page = None
             ctx = await self.ensure_browser()
             pages = [p for p in ctx.pages if not p.is_closed()]
-            page = pages[0] if pages else await ctx.new_page()
+            page = pages[-1] if pages else await ctx.new_page()
+            self._active_page = page
         if bring_to_front:
             await self._set_window_state("normal")
             await page.bring_to_front()
@@ -532,18 +548,29 @@ class BrowserManager:
             if not is_available:
                 continue
 
-            # Find visible SSO button for this provider on the login page
+            # Find visible SSO login button (strictly excluding footer/header social links like linkedin.com/company/...)
             sso_btn = None
             btn_loc = page.locator(
                 f"button:has-text('{prov_low}'), a:has-text('{prov_low}'), [role='button']:has-text('{prov_low}'), [aria-label*='{prov_low}' i]"
             )
             cnt = await btn_loc.count()
-            for idx in range(min(cnt, 6)):
+            auth_verbs = ("entrar", "login", "log in", "sign in", "signin", "continuar", "continue", "acessar", "conectar", "connect", "sso", "oauth", "iniciar sess")
+            for idx in range(min(cnt, 8)):
                 el = btn_loc.nth(idx)
                 try:
-                    if await el.is_visible():
-                        sso_btn = el
-                        break
+                    if not await el.is_visible():
+                        continue
+                    href = (await el.get_attribute("href") or "").lower()
+                    if any(bad in href for bad in ("linkedin.com/company", "linkedin.com/in/", "linkedin.com/school", "linkedin.com/jobs")):
+                        continue
+                    is_in_chrome = await el.evaluate("n => Boolean(n.closest('footer, nav'))")
+                    if is_in_chrome:
+                        continue
+                    txt_combo = ((await el.inner_text()) + " " + (await el.get_attribute("aria-label") or "")).strip().lower()
+                    if not any(v in txt_combo for v in auth_verbs):
+                        continue
+                    sso_btn = el
+                    break
                 except Exception:
                     continue
 

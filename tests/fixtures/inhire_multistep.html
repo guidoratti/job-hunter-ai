@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <title>InHire Multi-Step Application Fixture</title>
+  <style>
+    .hidden { display: none; }
+    .choice-card { border: 1px solid #ccc; padding: 10px; cursor: pointer; display: inline-block; }
+    .choice-card[aria-checked="true"] { background: #d1fae5; border-color: #10b981; }
+  </style>
+</head>
+<body>
+  <main>
+    <div role="progressbar" id="progress" aria-valuenow="33">Etapa 1 de 3</div>
+
+    <!-- Step 1: Contact + Prefilled +55 phone + CPF -->
+    <form id="step1">
+      <h2>Dados pessoais</h2>
+      <label for="full_name">Nome completo *</label>
+      <input id="full_name" name="full_name" type="text" required />
+
+      <label for="email">E-mail *</label>
+      <input id="email" name="email" type="email" required />
+
+      <label for="phone">Celular com DDD *</label>
+      <input id="phone" name="phone" type="tel" value="+55" required />
+
+      <label for="cpf">CPF *</label>
+      <input id="cpf" name="cpf" type="text" maxlength="11" required />
+
+      <button type="button" id="back-btn">Voltar</button>
+      <button type="button" id="sso-btn">Continuar com LinkedIn</button>
+      <button type="submit" id="step1-next">Continuar inscrição</button>
+    </form>
+
+    <!-- Step 2: Agreement card + OK button -->
+    <section id="step2" class="hidden">
+      <h2>Termos do processo seletivo</h2>
+      <div role="radio" tabindex="0" class="choice-card" id="agree-card" aria-checked="false">
+        Combinado, estou de acordo.
+      </div>
+      <div>
+        <button type="button" id="step2-ok" disabled>OK</button>
+      </div>
+    </section>
+
+    <!-- Step 3: Final Submit -->
+    <section id="step3" class="hidden">
+      <h2>Revisão final</h2>
+      <p>Tudo pronto para enviar sua candidatura.</p>
+      <button type="button" id="final-submit">Enviar candidatura</button>
+    </section>
+
+    <!-- Confirmation -->
+    <section id="done" class="hidden">
+      <h2>Inscrição feita com sucesso!</h2>
+      <button type="button" id="close-btn">Fechar</button>
+    </section>
+  </main>
+
+  <script>
+    const step1 = document.getElementById('step1');
+    const step2 = document.getElementById('step2');
+    const step3 = document.getElementById('step3');
+    const done = document.getElementById('done');
+    const prog = document.getElementById('progress');
+
+    step1.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const phoneDigits = document.getElementById('phone').value.replace(/\D/g, '');
+      const cpfDigits = document.getElementById('cpf').value.replace(/\D/g, '');
+      if (phoneDigits.length < 10 || cpfDigits.length !== 11) {
+        return;
+      }
+      step1.classList.add('hidden');
+      step2.classList.remove('hidden');
+      prog.setAttribute('aria-valuenow', '66');
+      prog.textContent = 'Etapa 2 de 3';
+    });
+
+    const agreeCard = document.getElementById('agree-card');
+    const step2Ok = document.getElementById('step2-ok');
+    agreeCard.addEventListener('click', () => {
+      agreeCard.setAttribute('aria-checked', 'true');
+      step2Ok.disabled = false;
+    });
+    step2Ok.addEventListener('click', () => {
+      step2.classList.add('hidden');
+      step3.classList.remove('hidden');
+      prog.setAttribute('aria-valuenow', '95');
+      prog.textContent = 'Etapa 3 de 3';
+    });
+
+    document.getElementById('final-submit').addEventListener('click', () => {
+      step3.classList.add('hidden');
+      done.classList.remove('hidden');
+      prog.setAttribute('aria-valuenow', '100');
+      prog.textContent = 'Concluído';
+    });
+  </script>
+</body>
+</html>

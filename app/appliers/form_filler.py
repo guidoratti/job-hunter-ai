@@ -9,13 +9,21 @@ from typing import Any
 
 from app import database as db
 from app.ai_engine import ai_engine
+from app.appliers.dom_utils import DEEP_DOM_JS_PRELUDE, get_active_form_targets
+from app.appliers.input_dispatcher import (
+    dispatch_brazilian_doc,
+    dispatch_combobox_option,
+    dispatch_radio_or_checkbox,
+    dispatch_select_option,
+    dispatch_text_value,
+)
 from app.browser_manager import browser_manager
 
 
 def format_phone_for_job(raw_phone: str, job: dict[str, Any]) -> str:
     """
     Format candidate phone number cleanly without special characters.
-    For Brazilian jobs: strip +55/0055 and all non-digits -> XXYYYYYZZZZ (e.g. 11981825286).
+    For Brazilian jobs: strip +55/0055 and all non-digits -> XXYYYYYZZZZ (e.g. 11999990000).
     For international jobs: keep leading '+' if present + digits only.
     """
     phone = (raw_phone or "").strip()
@@ -277,22 +285,7 @@ async def _detect_page_language(page, job: dict[str, Any]) -> str:
     return base_lang
 
 
-def get_active_form_targets(page) -> list[Any]:
-    """Return [page] plus any non-CAPTCHA child frames so embedded wizards (Typeform/InHire) are inspected."""
-    targets: list[Any] = [page]
-    try:
-        for fr in page.frames:
-            if fr == page.main_frame:
-                continue
-            f_url = (fr.url or "").lower()
-            if not f_url or f_url.startswith("about:") or any(
-                k in f_url for k in ("recaptcha", "hcaptcha", "turnstile", "doubleclick", "googletagmanager", "facebook")
-            ):
-                continue
-            targets.append(fr)
-    except Exception:
-        pass
-    return targets
+# get_active_form_targets is imported from app.appliers.dom_utils for backwards compatibility.
 
 
 async def upload_matching_resume(page, job: dict[str, Any], container=None) -> bool:
@@ -376,35 +369,79 @@ async def upload_matching_resume(page, job: dict[str, Any], container=None) -> b
     return False
 
 
-async def fill_visible_form_fields(page, job: dict[str, Any], container=None) -> tuple[int, list[str]]:
+async def fill_visible_form_fields(
+    page,
+    job: dict[str, Any],
+    container=None,
+    *,
+    validation_errors: list[dict[str, str]] | None = None,
+    refill_errored: bool = False,
+) -> tuple[int, list[str]]:
     """
-    Inspect visible empty form fields inside `container` (or whole `page`),
-    ask the Form-Filler Agent to answer them in the job's language, and fill them in.
+    Inspect visible empty (or validation-errored) form fields inside `container` (or whole `page`),
+    piercing open Shadow DOM and detecting custom ARIA comboboxes/radiogroups.
+    Uses framework-safe event dispatching (focus -> input -> change -> blur).
     Returns (filled_count, list_of_field_labels_needing_human_input).
     """
     scope = container if container is not None else page
+    errored_ids = [e.get("field_id", "") for e in (validation_errors or []) if e.get("field_id")]
+    errored_labels = [e.get("label", "").lower() for e in (validation_errors or []) if e.get("label")]
 
-    # Extract form fields via JS inside the container or document
-    js_extract = """
-    (root) => {
+    # Extract form fields via JS across Light DOM + open Shadow DOM
+    js_extract = (
+        "({ root, refillErrored, erroredIds, erroredLabels }) => {"
+        + DEEP_DOM_JS_PRELUDE
+        + r"""
       const container = root || document;
+      for (const stale of _deepQueryAll(container, '[data-jh-id], [data-jh-radio-group]')) {
+        if (!_isVisibleEl(stale)) {
+          try {
+            stale.removeAttribute('data-jh-id');
+            stale.removeAttribute('data-jh-radio-group');
+            stale.removeAttribute('data-jh-radio-opt');
+          } catch (e) {}
+        }
+      }
       const fields = [];
       const seen = new Set();
+      const errIdSet = new Set(erroredIds || []);
+      const errLblSet = new Set(erroredLabels || []);
+
+      function isFieldErrored(el, lbl) {
+        if (!refillErrored) return false;
+        const fid = el.getAttribute('data-jh-id') || el.id || el.name || '';
+        if (fid && errIdSet.has(fid)) return true;
+        if ((el.getAttribute('aria-invalid') || '').toLowerCase() === 'true') return true;
+        try { if (el.validity && !el.validity.valid) return true; } catch (e) {}
+        const low = (lbl || '').toLowerCase();
+        if (low && errLblSet.has(low)) return true;
+        return false;
+      }
 
       function getLabel(el) {
-        const isGeneric = (t) => !t || /^(digite sua resposta|type your answer|escreva aqui|sua resposta|your answer|resposta|answer|dd\/mm\/aaaa|mm\/dd\/yyyy|000\.000\.000-00|\+55)$/i.test(t.trim());
+        const isGeneric = (t) => !t || /^(digite sua resposta|type your answer|escreva aqui|sua resposta|your answer|resposta|answer|dd\/mm\/aaaa|mm\/dd\/yyyy|000\.000\.000-00|\+55|selecione|select)$/i.test(t.trim());
+        const rootNode = (el.getRootNode && el.getRootNode()) || document;
         if (el.id) {
-          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+          const lbl = _findLabelInRoots(rootNode, el.id) || _findLabelInRoots(document, el.id);
           if (lbl && !isGeneric(lbl.innerText)) return lbl.innerText.trim();
         }
-        const parentLabel = el.closest('label');
+        const parentLabel = _closestAcrossShadow(el, 'label');
         if (parentLabel && !isGeneric(parentLabel.innerText)) return parentLabel.innerText.trim();
-        const group = el.closest('fieldset, .fb-dash-form-element, .form-group, .field, .v-input, .el-form-item');
+        const labelledBy = (el.getAttribute('aria-labelledby') || '').trim();
+        if (labelledBy) {
+          const parts = labelledBy.split(/\s+/).map(id => {
+            const n = (rootNode.getElementById && rootNode.getElementById(id)) || document.getElementById(id);
+            return n ? (n.innerText || n.textContent || '').trim() : '';
+          }).filter(Boolean);
+          if (parts.length && !isGeneric(parts.join(' '))) return parts.join(' ');
+        }
+        const directAria = (el.getAttribute('aria-label') || '').trim();
+        if (directAria && !isGeneric(directAria)) return directAria;
+        const group = _closestAcrossShadow(el, 'fieldset, .fb-dash-form-element, .form-group, .field, .v-input, .el-form-item');
         if (group) {
           const legend = group.querySelector('legend, label, .fb-dash-form-element__label, span[aria-hidden="true"]');
           if (legend && !isGeneric(legend.innerText)) return legend.innerText.trim();
         }
-        // Climb up parent containers for React/Vue/Typeform/InHire layouts where question text is a heading/div above the input
         let p = el.parentElement;
         for (let depth = 0; depth < 6 && p && p !== document.body; depth++) {
           const lbl = p.querySelector(':scope > label, :scope > div > label, :scope > span > label');
@@ -417,7 +454,6 @@ async def fill_visible_form_fields(page, job: dict[str, Any], container=None) ->
               return txt;
             }
           }
-          // Also check immediate previous sibling of this ancestor
           const prev = p.previousElementSibling;
           if (prev && !prev.contains(el)) {
             const ptxt = (prev.innerText || '').trim();
@@ -427,16 +463,17 @@ async def fill_visible_form_fields(page, job: dict[str, Any], container=None) ->
           }
           p = p.parentElement;
         }
-        const aria = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.name || '';
-        return aria.trim();
+        const fallback = el.getAttribute('placeholder') || el.name || '';
+        return fallback.trim();
       }
 
       function getRadioOptionLabel(el) {
+        const rootNode = (el.getRootNode && el.getRootNode()) || document;
         if (el.id) {
-          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+          const lbl = _findLabelInRoots(rootNode, el.id) || _findLabelInRoots(document, el.id);
           if (lbl && lbl.innerText.trim()) return lbl.innerText.trim();
         }
-        const parentLabel = el.closest('label');
+        const parentLabel = _closestAcrossShadow(el, 'label');
         if (parentLabel && parentLabel.innerText.trim()) return parentLabel.innerText.trim();
         if (el.parentElement && el.parentElement.innerText && el.parentElement.innerText.trim().length < 140) {
           return el.parentElement.innerText.trim();
@@ -447,7 +484,7 @@ async def fill_visible_form_fields(page, job: dict[str, Any], container=None) ->
       function getRadioGroupLabel(radios, fallback) {
         const first = radios[0];
         const optionSet = new Set(radios.map(r => getRadioOptionLabel(r).toLowerCase()));
-        let node = first.closest('fieldset, [role="radiogroup"], .fb-dash-form-element, .form-group') || first.parentElement;
+        let node = _closestAcrossShadow(first, 'fieldset, [role="radiogroup"], .fb-dash-form-element, .form-group') || first.parentElement;
         for (let depth = 0; depth < 5 && node && node !== document.body; depth++) {
           const candidates = node.querySelectorAll('legend, h1, h2, h3, h4, p, [class*="question" i], [class*="title" i], [class*="label" i]');
           for (const c of candidates) {
@@ -457,7 +494,6 @@ async def fill_visible_form_fields(page, job: dict[str, Any], container=None) ->
               return txt;
             }
           }
-          // Check previous sibling heading/paragraph
           let prev = node.previousElementSibling;
           if (prev) {
             const txt = (prev.innerText || '').trim();
@@ -470,31 +506,30 @@ async def fill_visible_form_fields(page, job: dict[str, Any], container=None) ->
         return fallback;
       }
 
-      const elements = container.querySelectorAll('input, textarea, select');
+      const elements = _deepQueryAll(container, 'input, textarea, select');
       let idx = 0;
       for (const el of elements) {
         const type = (el.type || el.tagName).toLowerCase();
         if (el.disabled) continue;
         if (['hidden', 'submit', 'button', 'file', 'password', 'image', 'reset', 'search'].includes(type)) continue;
 
-        const style = window.getComputedStyle(el);
-        const isVis = style.display !== 'none' && style.visibility !== 'hidden';
+        const isVis = _isVisibleEl(el);
         if (!isVis && type !== 'radio') continue;
+
+        // Skip inputs that are part of an ARIA combobox (handled below as 'combobox')
+        if ((el.getAttribute('role') || '').toLowerCase() === 'combobox') continue;
 
         const key = el.name || el.id || `auto_field_${idx}`;
         if (type === 'radio') {
           if (seen.has(key)) continue;
+          const rootNode = (el.getRootNode && el.getRootNode()) || container;
           const radios = el.name
-            ? Array.from(container.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.name)}"]`))
+            ? Array.from(rootNode.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.name)}"]`))
             : [el];
-          // Ensure at least one radio or its parent label is actually visible on screen
           const anyVisible = radios.some(r => {
-            const s = window.getComputedStyle(r);
-            if (s.display !== 'none' && s.visibility !== 'hidden') return true;
-            const lbl = (r.id && document.querySelector(`label[for="${CSS.escape(r.id)}"]`)) || r.closest('label') || r.parentElement;
-            if (!lbl) return false;
-            const ls = window.getComputedStyle(lbl);
-            return ls.display !== 'none' && ls.visibility !== 'hidden' && lbl.getBoundingClientRect().height > 0;
+            if (_isVisibleEl(r)) return true;
+            const lbl = (r.id && _findLabelInRoots(rootNode, r.id)) || _closestAcrossShadow(r, 'label') || r.parentElement;
+            return _isVisibleEl(lbl);
           });
           if (!anyVisible) continue;
           seen.add(key);
@@ -517,9 +552,12 @@ async def fill_visible_form_fields(page, job: dict[str, Any], container=None) ->
         if (el.tagName === 'SELECT') {
           const currentVal = el.value;
           const options = Array.from(el.options).map(o => o.text.trim()).filter(t => t && !/^(select|selecione|escolha|seleziona|--)/i.test(t));
-          if (currentVal && !/^(select|selecione|escolha|seleziona|--|)$/i.test(el.options[el.selectedIndex]?.text?.trim() || '')) continue;
+          const lblTxt = getLabel(el);
+          const selText = el.options[el.selectedIndex]?.text?.trim() || '';
+          const alreadyChosen = currentVal && !/^(select|selecione|escolha|seleziona|--|)$/i.test(selText);
+          if (alreadyChosen && !isFieldErrored(el, lblTxt)) continue;
           el.setAttribute('data-jh-id', `jh_${idx}`);
-          fields.push({ id: `jh_${idx}`, label: getLabel(el), type: 'select', options, required: el.required });
+          fields.push({ id: `jh_${idx}`, label: lblTxt, type: 'select', options, required: el.required });
           idx++;
           continue;
         }
@@ -538,11 +576,11 @@ async def fill_visible_form_fields(page, job: dict[str, Any], container=None) ->
         const lowLabel = labelTxt.toLowerCase();
         const isPhoneField = (
           type === 'tel' ||
-          /phone|telefone|celular|whatsapp|ddd|telefono/i.test(lowLabel + ' ' + (el.name || '') + ' ' + (el.className || ''))
+          /phone|telefone|celular|whatsapp|ddd|telefono/i.test(lowLabel + ' ' + (el.name || '') + ' ' + (typeof el.className === 'string' ? el.className : ''))
         );
-        // Treat country-code-only prefilled phone inputs (e.g. "+55" on InHire) as UNFILLED!
         const isPrefixOnlyPhone = isPhoneField && /^\+?\d{1,3}$/.test(curVal);
-        if (curVal.length > 0 && !isPrefixOnlyPhone) continue;
+        const errored = isFieldErrored(el, labelTxt);
+        if (curVal.length > 0 && !isPrefixOnlyPhone && !errored) continue;
         el.setAttribute('data-jh-id', `jh_${idx}`);
         fields.push({
           id: `jh_${idx}`,
@@ -551,16 +589,17 @@ async def fill_visible_form_fields(page, job: dict[str, Any], container=None) ->
           input_type: type,
           existing_prefix: isPrefixOnlyPhone ? curVal : '',
           is_phone: isPhoneField,
+          errored,
           options: [],
           required: el.required || el.getAttribute('aria-required') === 'true' || labelTxt.includes('*'),
         });
         idx++;
       }
 
-      // Also support custom ARIA radiogroups (e.g. React/MUI/Gupy without native <input type="radio">)
-      const ariaGroups = container.querySelectorAll('[role="radiogroup"]');
+      // Support custom ARIA radiogroups (React/MUI/Gupy without native <input type="radio">)
+      const ariaGroups = _deepQueryAll(container, '[role="radiogroup"]');
       for (const grp of ariaGroups) {
-        if (grp.querySelector('input[type="radio"]')) continue; // already handled above
+        if (grp.querySelector('input[type="radio"]')) continue;
         const items = Array.from(grp.querySelectorAll('[role="radio"]'));
         if (!items.length) continue;
         if (items.some(it => it.getAttribute('aria-checked') === 'true')) continue;
@@ -576,16 +615,66 @@ async def fill_visible_form_fields(page, job: dict[str, Any], container=None) ->
         idx++;
       }
 
+      // Support custom JS/React/MUI/Workday comboboxes & dropdowns ([role="combobox"], [aria-haspopup="listbox"])
+      const combos = _deepQueryAll(container, '[role="combobox"], [aria-haspopup="listbox"]');
+      for (const cb of combos) {
+        if (cb.disabled || !_isVisibleEl(cb)) continue;
+        if (cb.tagName === 'SELECT') continue;
+        const lblTxt = getLabel(cb);
+        const curText = (cb.value || cb.innerText || '').trim();
+        const isPlaceholder = !curText || /^(select|selecione|escolha|seleziona|choose|--|nenhum)/i.test(curText);
+        if (!isPlaceholder && !isFieldErrored(cb, lblTxt)) continue;
+        const fid = `jh_${idx}`;
+        cb.setAttribute('data-jh-id', fid);
+        // Grab inline options if listbox is already mounted via aria-controls
+        const options = [];
+        const listId = cb.getAttribute('aria-controls') || cb.getAttribute('aria-owns') || '';
+        if (listId) {
+          const lb = ((cb.getRootNode && cb.getRootNode().getElementById) && cb.getRootNode().getElementById(listId)) || document.getElementById(listId);
+          if (lb) {
+            for (const o of lb.querySelectorAll('[role="option"], li')) {
+              const ot = (o.innerText || o.textContent || '').trim();
+              if (ot) options.push(ot);
+            }
+          }
+        }
+        fields.push({
+          id: fid,
+          label: lblTxt,
+          type: 'combobox',
+          options: options.slice(0, 40),
+          required: cb.required || cb.getAttribute('aria-required') === 'true' || lblTxt.includes('*'),
+        });
+        idx++;
+      }
+
       return fields;
     }
     """
+    )
 
     try:
         if container is not None:
             handle = await container.element_handle()
-            extracted = await page.evaluate(js_extract, handle)
+            extracted = await page.evaluate(
+                js_extract,
+                {
+                    "root": handle,
+                    "refillErrored": refill_errored,
+                    "erroredIds": errored_ids,
+                    "erroredLabels": errored_labels,
+                },
+            )
         else:
-            extracted = await page.evaluate(js_extract, None)
+            extracted = await page.evaluate(
+                js_extract,
+                {
+                    "root": None,
+                    "refillErrored": refill_errored,
+                    "erroredIds": errored_ids,
+                    "erroredLabels": errored_labels,
+                },
+            )
     except Exception:
         return 0, []
 
@@ -861,12 +950,36 @@ async def fill_visible_form_fields(page, job: dict[str, Any], container=None) ->
                     # Mark that a letter was inserted so the applier ALWAYS pauses for user approval before submit
                     job["_letter_requires_approval"] = True
                     continue
+        if ftype == "combobox":
+            if any(k in lbl for k in heard_about_keywords):
+                direct_answers[f["id"]] = "LinkedIn"
+                continue
+            if any(k in lbl for k in ("país", "pais", "country")) and profile.get("country"):
+                direct_answers[f["id"]] = profile.get("country", "")
+                continue
+            if any(k in lbl for k in ("estado", "state", "uf")) and "civil" not in lbl and profile.get("state"):
+                direct_answers[f["id"]] = profile.get("state", "")
+                continue
+            if any(k in lbl for k in ("cidade", "city", "localidade")) and profile.get("city"):
+                direct_answers[f["id"]] = profile.get("city", "")
+                continue
+            if gender_val and any(k in lbl for k in ("gender", "gênero", "genero", "sexo")):
+                direct_answers[f["id"]] = gender_val
+                continue
+            if accessibility_val and any(k in lbl for k in ("pcd", "deficiência", "deficiencia", "disability", "accessibility")):
+                direct_answers[f["id"]] = accessibility_val
+                continue
+
         remaining_for_ai.append(f)
 
     needs_human_ids: set[str] = set()
     ai_answers: dict[str, Any] = {}
     if remaining_for_ai:
-        ai_result = await ai_engine.answer_form_questions(job, remaining_for_ai)
+        ai_result = await ai_engine.answer_form_questions(
+            job,
+            remaining_for_ai,
+            validation_errors=validation_errors,
+        )
         ai_answers = ai_result.get("answers", {})
         needs_human_ids = set(ai_result.get("needs_human", []))
 
@@ -894,93 +1007,26 @@ async def fill_visible_form_fields(page, job: dict[str, Any], container=None) ->
             continue
         ftype = meta["type"]
         try:
-            if ftype == "radio":
-                opts_list = meta.get("options") or []
-                val_low = str(val).strip().lower()
-                matched_idx = None
-                for o_idx, o_txt in enumerate(opts_list):
-                    if o_txt.strip().lower() == val_low or val_low in o_txt.strip().lower():
-                        matched_idx = o_idx
-                        break
-
-                clicked = False
-                if matched_idx is not None:
-                    target_radio = scope.locator(
-                        f"[data-jh-radio-group='{fid}'][data-jh-radio-opt='{matched_idx}']"
-                    ).first
-                    if await target_radio.count() > 0:
-                        try:
-                            await target_radio.scroll_into_view_if_needed(timeout=3000)
-                        except Exception:
-                            pass
-                        if meta.get("is_aria_radio"):
-                            await target_radio.click(force=True)
-                            clicked = True
-                        else:
-                            # Prefer clicking associated <label> (triggers React onChange cleanly), fallback to .check(force=True)
-                            rid = await target_radio.get_attribute("id")
-                            if rid:
-                                lbl_el = page.locator(f"label[for='{rid}']").first
-                                if await lbl_el.count() > 0 and await lbl_el.is_visible():
-                                    try:
-                                        await lbl_el.click(timeout=3000)
-                                        clicked = True
-                                    except Exception:
-                                        pass
-                            if not clicked:
-                                try:
-                                    await target_radio.check(force=True, timeout=3000)
-                                    clicked = True
-                                except Exception:
-                                    await target_radio.evaluate("n => n.click()")
-                                    clicked = True
-
-                if not clicked:
-                    rname = meta.get("radio_name")
-                    if rname:
-                        radios = scope.locator(f"input[type='radio'][name='{rname}']")
-                        count = await radios.count()
-                        for i in range(count):
-                            r = radios.nth(i)
-                            r_val = (await r.get_attribute("value") or "").lower()
-                            parent_text = (await r.locator("xpath=..").inner_text()).lower()
-                            if val_low in (r_val, parent_text) or val_low in parent_text:
-                                await r.check(force=True)
-                                clicked = True
-                                break
-                if clicked:
+            if ftype in ("radio", "checkbox"):
+                if await dispatch_radio_or_checkbox(scope, page, meta, val):
                     filled_count += 1
             elif ftype == "select":
                 sel = scope.locator(f"[data-jh-id='{fid}']").first
-                try:
-                    await sel.select_option(label=str(val))
-                except Exception:
-                    await sel.select_option(value=str(val))
-                filled_count += 1
-            elif ftype == "checkbox":
-                if val is True or str(val).lower() in ("true", "yes", "sim", "sì"):
-                    await scope.locator(f"[data-jh-id='{fid}']").first.check(force=True)
+                if await dispatch_select_option(sel, str(val)):
+                    filled_count += 1
+            elif ftype == "combobox":
+                cb = scope.locator(f"[data-jh-id='{fid}']").first
+                if await dispatch_combobox_option(scope, cb, str(val)):
                     filled_count += 1
             else:
                 el = scope.locator(f"[data-jh-id='{fid}']").first
-                await el.scroll_into_view_if_needed(timeout=3000)
                 val_str = str(val)
                 doc_kind = meta.get("doc_kind")
                 existing_prefix = (meta.get("existing_prefix") or "").strip()
                 if doc_kind in ("cpf", "rg"):
-                    await _fill_brazilian_doc_field(el, val_str, doc_kind)
-                elif existing_prefix:
-                    # Masked country-code phone inputs (e.g. "+55" on InHire/react-phone-input-2):
-                    # focus at end and type digits cleanly so the component keeps +55 and formats properly.
-                    await el.click(timeout=3000)
-                    await el.press("End")
-                    await el.type(val_str, delay=25)
-                    after_digits = re.sub(r"\D", "", await el.input_value())
-                    expected_tail = re.sub(r"\D", "", val_str)[-8:]
-                    if expected_tail and expected_tail not in after_digits:
-                        await el.fill(f"{existing_prefix}{val_str}")
+                    await dispatch_brazilian_doc(el, val_str, doc_kind)
                 else:
-                    await el.fill(val_str)
+                    await dispatch_text_value(el, val_str, existing_prefix=existing_prefix)
                 filled_count += 1
         except Exception:
             if meta.get("required"):
@@ -990,74 +1036,8 @@ async def fill_visible_form_fields(page, job: dict[str, Any], container=None) ->
 
 
 async def _fill_brazilian_doc_field(el, raw_val: str, doc_kind: str) -> None:
-    """
-    Fill CPF or RG safely without truncating digits:
-    - Always types clean unformatted characters first so JS auto-masks insert dots/dashes automatically
-      AND digits-only fields (e.g. maxlength=11) never cut off trailing digits.
-    - Verifies the full digit count landed in the input.
-    - For RG: if a numeric-only field rejects a trailing check letter (e.g. 'X'), falls back to digits-only.
-    - Only inserts literal punctuation (000.000.000-00 / 00.000.000-X) if the input's HTML5 pattern
-      explicitly rejects unformatted input AND maxlength allows punctuation.
-    """
-    max_len_attr = await el.get_attribute("maxlength")
-    try:
-        max_len = int(max_len_attr) if max_len_attr and int(max_len_attr) > 0 else None
-    except ValueError:
-        max_len = None
-
-    if doc_kind == "cpf":
-        digits = re.sub(r"\D", "", raw_val)
-        await el.click(timeout=3000)
-        await el.fill("")
-        await el.type(digits, delay=20)
-        actual = await el.input_value()
-        actual_digits = re.sub(r"\D", "", actual)
-        if actual_digits != digits:
-            await el.fill(digits)
-            actual = await el.input_value()
-            actual_digits = re.sub(r"\D", "", actual)
-
-        # Only apply literal dots/dash if HTML5 pattern explicitly demands them and maxlength permits 14 chars
-        if len(digits) == 11 and (max_len is None or max_len >= 14):
-            try:
-                pattern_mismatch = await el.evaluate("n => Boolean(n.validity && n.validity.patternMismatch)")
-            except Exception:
-                pattern_mismatch = False
-            if pattern_mismatch and "." not in actual:
-                formatted = f"{digits[:3]}.{digits[3:6]}.{digits[6:9]}-{digits[9:]}"
-                await el.fill(formatted)
-        return
-
-    # RG handling: e.g. '35546844X' -> try clean alnum first, fallback to digits-only if 'X' rejected
-    clean_alnum = re.sub(r"[^0-9A-Za-z]", "", raw_val).upper()
-    digits_only = re.sub(r"\D", "", clean_alnum)
-    input_type = (await el.get_attribute("type") or "").lower()
-
-    initial = digits_only if input_type == "number" else clean_alnum
-    if max_len is not None and len(initial) > max_len:
-        # If maxlength matches digits-only length (e.g. 8 digits without check digit), use digits_only
-        initial = digits_only[:max_len]
-
-    await el.click(timeout=3000)
-    await el.fill("")
-    await el.type(initial, delay=20)
-    actual = await el.input_value()
-    actual_alnum = re.sub(r"[^0-9A-Za-z]", "", actual).upper()
-
-    # If typing failed or input rejected the trailing letter 'X' causing empty/partial value, fallback to digits_only
-    if len(re.sub(r"\D", "", actual_alnum)) < len(digits_only):
-        await el.fill(digits_only)
-        actual = await el.input_value()
-
-    # Only apply literal punctuation if HTML5 pattern explicitly demands it and maxlength allows it
-    if len(clean_alnum) >= 8 and (max_len is None or max_len >= len(clean_alnum) + 3):
-        try:
-            pattern_mismatch = await el.evaluate("n => Boolean(n.validity && n.validity.patternMismatch)")
-        except Exception:
-            pattern_mismatch = False
-        if pattern_mismatch and "." not in actual and len(clean_alnum) == 9:
-            formatted = f"{clean_alnum[:2]}.{clean_alnum[2:5]}.{clean_alnum[5:8]}-{clean_alnum[8]}"
-            await el.fill(formatted)
+    """Backwards-compatible wrapper around input_dispatcher.dispatch_brazilian_doc."""
+    await dispatch_brazilian_doc(el, raw_val, doc_kind)
 
 
 async def try_click_agreement_choices(target, job_id: int | None = None) -> bool:
@@ -1240,9 +1220,29 @@ async def check_application_success(page, job_id: int | None = None) -> bool:
         "you've applied",
         "candidatura inviata",
     )
+    js_deep_text = (
+        "() => {"
+        + DEEP_DOM_JS_PRELUDE
+        + r"""
+      let txt = (document.body?.innerText || '');
+      const hosts = _deepQueryAll(document, '*');
+      for (const el of hosts) {
+        if (el.shadowRoot) {
+          for (const child of el.shadowRoot.querySelectorAll('h1, h2, h3, h4, p, div, section, span')) {
+            if (_isVisibleEl(child)) {
+              const ct = (child.innerText || child.textContent || '').trim();
+              if (ct) txt += '\n' + ct;
+            }
+          }
+        }
+      }
+      return txt.slice(0, 8000).toLowerCase();
+    }
+    """
+    )
     for target in get_active_form_targets(page):
         try:
-            body_low = (await target.evaluate("() => (document.body?.innerText || '').slice(0, 6000).toLowerCase()")) or ""
+            body_low = (await target.evaluate(js_deep_text)) or ""
             if any(p in body_low for p in success_phrases):
                 await browser_manager.log("🎉 Confirmation screen detected — application succeeded!", level="success", job_id=job_id)
                 for close_txt in ("fechar", "close", "concluir"):

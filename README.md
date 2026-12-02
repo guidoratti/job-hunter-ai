@@ -36,7 +36,13 @@ An open-source, **local-first** web application (Python + FastAPI + Playwright +
 
 ## Quick Start
 
-### One-Command Installers *(Easiest!)*
+### One-Command Installers *(Easiest — Copy & Paste!)*
+
+- **macOS (Terminal — 1-line automatic install, setup & launch)**:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/guidoratti/job-hunter-ai/main/install.sh | bash
+  ```
+  *(Open **Terminal**, paste the line above, and press **Enter**. It automatically checks Git/Python on Apple Silicon & Intel Macs, downloads Job Hunter AI to `~/JobHunterAI`, installs all dependencies + Playwright Chromium, creates a native **`Job Hunter AI.app`** with the 8-bit brain icon searchable via **Spotlight (`Cmd + Space`)** and **Applications**, and opens the app at `http://127.0.0.1:8000`! Running the same command again safely updates an existing installation.)*
 
 - **Windows (PowerShell)**:
   ```powershell
@@ -44,11 +50,10 @@ An open-source, **local-first** web application (Python + FastAPI + Playwright +
   ```
   *(Automatically installs Git & Python 3.12 if needed, downloads Job Hunter AI to `%USERPROFILE%\JobHunterAI`, installs dependencies + Chromium, and creates a **Job Hunter AI** Start Menu shortcut!)*
 
-- **macOS / Linux (Terminal)**:
+- **Linux (Terminal)**:
   ```bash
   curl -fsSL https://raw.githubusercontent.com/guidoratti/job-hunter-ai/main/install.sh | bash
   ```
-  *(Downloads Job Hunter AI to `~/JobHunterAI`, installs dependencies + Chromium, and creates a double-clickable **Job Hunter AI.command** launcher on macOS Desktop or a Linux desktop shortcut!)*
 
 ---
 

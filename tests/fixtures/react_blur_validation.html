@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <title>React onBlur Gated Form Fixture</title>
+  <style>.hidden { display: none; }</style>
+</head>
+<body>
+  <main>
+    <form id="react-form">
+      <h2>Informações Básicas</h2>
+      <label for="r-name">Full Name *</label>
+      <input id="r-name" name="full_name" type="text" required />
+
+      <label for="r-email">Email *</label>
+      <input id="r-email" name="email" type="email" required />
+
+      <div class="footer">
+        <button type="button" id="cancel-btn">Cancelar</button>
+        <button type="submit" id="next-btn" disabled>Avançar</button>
+      </div>
+    </form>
+
+    <section id="confirmed" class="hidden">
+      <h2>Application submitted</h2>
+      <p>Thank you for applying!</p>
+    </section>
+  </main>
+
+  <script>
+    // Simulates Formik / React Hook Form (mode: 'onBlur') where Submit stays disabled until blur fires
+    const touched = { name: false, email: false };
+    const nameEl = document.getElementById('r-name');
+    const emailEl = document.getElementById('r-email');
+    const nextBtn = document.getElementById('next-btn');
+
+    function recompute() {
+      const ok = touched.name && touched.email && nameEl.value.trim().length > 2 && emailEl.value.includes('@');
+      nextBtn.disabled = !ok;
+    }
+
+    nameEl.addEventListener('blur', () => { touched.name = true; recompute(); });
+    emailEl.addEventListener('blur', () => { touched.email = true; recompute(); });
+
+    document.getElementById('react-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      if (nextBtn.disabled) return;
+      document.getElementById('react-form').classList.add('hidden');
+      document.getElementById('confirmed').classList.remove('hidden');
+    });
+  </script>
+</body>
+</html>

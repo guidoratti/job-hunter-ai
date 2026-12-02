@@ -801,10 +801,11 @@ STRICT RULES:
         self,
         job: dict[str, Any],
         fields: list[dict[str, Any]],
+        validation_errors: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         """
         Answer structured application form fields in the job's language.
-        Each field: {"id": str, "label": str, "type": "text"|"textarea"|"select"|"radio"|"checkbox"|"number", "options": [...], "required": bool}
+        Each field: {"id": str, "label": str, "type": "text"|"textarea"|"select"|"radio"|"checkbox"|"number"|"combobox", "options": [...], "required": bool}
         Returns: {"answers": {field_id: value}, "needs_human": [field_id, ...], "reason": str}
         """
         lang = job.get("language") or "pt"
@@ -822,6 +823,14 @@ STRICT RULES:
         u_cur = profile.get("salary_currency") or "BRL"
         u_per = profile.get("salary_period") or "monthly"
 
+        err_block = ""
+        if validation_errors:
+            err_block = (
+                "\nACTIVE VALIDATION ERRORS FROM PREVIOUS ATTEMPT (MUST FIX THESE FORMAT/REQUIREMENT ISSUES):\n"
+                + json.dumps(validation_errors, ensure_ascii=False, indent=2)
+                + "\n"
+            )
+
         cand_name = profile.get("full_name") or "the candidate"
         prompt = f"""You are filling out a job application form on behalf of {cand_name}.
 Respond strictly in {lang_name} (except for exact option text that must match one of the provided options).
@@ -833,14 +842,14 @@ JOB:
 {job.get('title')} at {job.get('company')} ({job.get('location')})
 Estimated Market Average Salary for this role: {est_avg} {est_cur}/{est_per}
 Candidate Target Salary Range: {u_min} - {u_max} {u_cur}/{u_per}
-
+{err_block}
 FORM FIELDS TO FILL (JSON):
 {json.dumps(fields, ensure_ascii=False, indent=2)}
 
 RULES:
-- For "select" or "radio" fields, your answer MUST match one of the provided "options" verbatim.
+- For "select", "combobox", or "radio" fields, your answer MUST match one of the provided "options" verbatim (if options are provided).
 - If a field asks where/how the candidate heard about this position (referral/source dropdown or text), ALWAYS answer "LinkedIn" (or select the exact option containing "LinkedIn").
-- For phone number fields on Brazilian jobs, ALWAYS exclude "+55" and all special characters — use pure digits XXYYYYYZZZZ (e.g. 11981825286).
+- For phone number fields on Brazilian jobs, ALWAYS exclude "+55" and all special characters — use pure digits XXYYYYYZZZZ (e.g. 11999990000).
 - For "number" fields (e.g. years of experience), return ONLY a plain integer string like "13" or "8".
 - For salary expectation fields ("Pretensão salarial", "Salary expectation", "Aspettativa salariale"): use the realistic market average salary for this position ({est_avg} {est_cur}/{est_per} if > 0, otherwise estimate the market average for this role), ensuring it is AT LEAST the candidate's floor minimum ({u_min} {u_cur}/{u_per}) when a minimum is configured. Return plain numbers without currency symbols if numeric.
 - For "checkbox" or consent/agreement fields (terms, privacy, LGPD, recruitment platform registration): return true or choose the affirmative agreement option (e.g. "Combinado, estou de acordo.", "Concordo", "Sim").
@@ -862,6 +871,58 @@ Return ONLY a valid JSON object:
             "needs_human": data.get("needs_human", []),
             "reason": str(data.get("reason", "")),
         }
+
+    async def resolve_navigation_action(
+        self,
+        page_summary: str,
+        interactive_nodes: list[dict[str, Any]],
+        allowed_intents: list[str],
+        validation_errors: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Tier-3 Accessibility Tree fallback: pick the single best forward CTA (`nav_id`)
+        when deterministic semantic/synonym matching is ambiguous or stalled.
+        """
+        if not interactive_nodes or not await self.has_any_provider():
+            return {"nav_id": "", "intent": "human_required", "reason": "No interactive nodes or AI provider"}
+
+        prompt = f"""You are a resilient web-application navigation agent advancing a job application form.
+Choose the SINGLE best enabled interactive element to progress the application forward.
+
+PAGE CONTEXT:
+{page_summary[:1500]}
+
+ALLOWED INTENTS: {json.dumps(allowed_intents)}
+ACTIVE VALIDATION ERRORS: {json.dumps(validation_errors or [], ensure_ascii=False)}
+
+VISIBLE ENABLED INTERACTIVE ELEMENTS (Accessibility Tree):
+{json.dumps(interactive_nodes[:35], ensure_ascii=False, indent=2)}
+
+RULES:
+- NEVER pick Back, Previous, Voltar, Cancel, Close, Skip, Logout, Help, Privacy Policy, or Cookie buttons.
+- NEVER pick SSO buttons (e.g. "Continue with Google/LinkedIn") if the user is already inside an application form.
+- Pick "landing_apply" for an initial Apply/Candidatar-se CTA on a job description page.
+- Pick "advance" for Next / Continue / Continuar / Avançar / Save & Continue / Review / OK / Start buttons.
+- Pick "submit" ONLY for final Submit / Enviar candidatura / Finalizar buttons.
+- If no safe forward button exists or human intervention is clearly required, return nav_id="" and intent="human_required".
+
+Return ONLY a valid JSON object:
+{{
+  "nav_id": "jh_nav_X or empty string",
+  "intent": "landing_apply" | "advance" | "submit" | "human_required",
+  "reason": "short 1-sentence justification"
+}}
+"""
+        try:
+            raw_text = await self._generate_for_role("form", prompt)
+            data = _extract_json_block(raw_text or "{}")
+            return {
+                "nav_id": str(data.get("nav_id") or "").strip(),
+                "intent": str(data.get("intent") or "human_required").strip().lower(),
+                "reason": str(data.get("reason") or "").strip(),
+            }
+        except Exception as exc:
+            return {"nav_id": "", "intent": "human_required", "reason": str(exc)}
 
     async def extract_profile_from_documents(self, language: str = "pt") -> dict[str, str]:
         """

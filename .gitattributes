@@ -1,0 +1,5 @@
+# Ensure macOS/Linux shell scripts ALWAYS use Unix LF line endings (prevents CRLF errors on macOS)
+*.sh text eol=lf
+*.command text eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf

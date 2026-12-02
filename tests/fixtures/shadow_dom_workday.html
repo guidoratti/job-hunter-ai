@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Shadow DOM + Custom Combobox ATS Fixture</title>
+</head>
+<body>
+  <div id="host"></div>
+
+  <script>
+    const host = document.getElementById('host');
+    const shadow = host.attachShadow({ mode: 'open' });
+    shadow.innerHTML = `
+      <style>
+        .hidden { display: none; }
+        .listbox { border: 1px solid #999; padding: 4px; background: #fff; }
+        [role="option"] { padding: 4px 8px; cursor: pointer; }
+      </style>
+      <form id="wd-form">
+        <h2>Workday Candidate Details</h2>
+        <label for="wd-city">City *</label>
+        <input id="wd-city" name="city" type="text" required />
+
+        <label id="src-lbl">How did you hear about us? *</label>
+        <button type="button" id="src-combo" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-label="How did you hear about us?">
+          Select
+        </button>
+        <div id="src-list" role="listbox" class="listbox hidden">
+          <div role="option" data-val="Company Website">Company Website</div>
+          <div role="option" data-val="LinkedIn">LinkedIn</div>
+          <div role="option" data-val="Referral">Referral</div>
+        </div>
+
+        <button type="submit" id="save-cont" data-automation-id="bottom-navigation-next-button">Save and Continue</button>
+      </form>
+      <section id="done" class="hidden">
+        <h2>Application received</h2>
+        <p>Thank you for applying!</p>
+      </section>
+    `;
+
+    const combo = shadow.getElementById('src-combo');
+    const list = shadow.getElementById('src-list');
+    let chosenSource = '';
+
+    combo.addEventListener('click', () => {
+      const open = list.classList.toggle('hidden') === false;
+      combo.setAttribute('aria-expanded', String(open));
+    });
+
+    list.querySelectorAll('[role="option"]').forEach((opt) => {
+      opt.addEventListener('click', () => {
+        chosenSource = opt.getAttribute('data-val');
+        combo.textContent = chosenSource;
+        list.classList.add('hidden');
+        combo.setAttribute('aria-expanded', 'false');
+      });
+    });
+
+    shadow.getElementById('wd-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const city = shadow.getElementById('wd-city').value.trim();
+      if (!city || chosenSource !== 'LinkedIn') return;
+      shadow.getElementById('wd-form').classList.add('hidden');
+      shadow.getElementById('done').classList.remove('hidden');
+    });
+  </script>
+</body>
+</html>

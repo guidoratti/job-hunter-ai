@@ -908,8 +908,9 @@ function formatJobDisplayTitle(j) {
 
 function renderJobs() {
   const container = document.getElementById("jobsList");
-  const selectedCount = jobsCache.filter((j) => j.selected === 1).length;
-  const applicableCount = jobsCache.filter((j) => ["new", "needs_action", "failed"].includes(j.status)).length;
+  const selectedRunnable = jobsCache.filter((j) => j.selected === 1 && j.status !== "applied");
+  const selectedCount = selectedRunnable.length;
+  const applicableCount = jobsCache.filter((j) => j.status !== "applied").length;
   document.getElementById("selectedCount").textContent = selectedCount;
   const appAllEl = document.getElementById("applicableCount");
   if (appAllEl) appAllEl.textContent = applicableCount;
@@ -924,10 +925,15 @@ function renderJobs() {
       const scoreClass = j.match_score >= 75 ? "badge-score-high" : j.match_score >= 50 ? "badge-score-mid" : "badge-score-low";
       const tierLabel = TIER_LABELS[j.priority_tier] || `P${j.priority_tier}`;
       const tierClass = j.priority_tier === 1 ? "badge-tier-1" : "";
-      const statusClass = j.status === "applied" ? "badge-status-applied" : "";
+      const isApplied = j.status === "applied";
+      const isActivelyApplying = isApplying && (currentApplyingJobId === j.id || j.status === "applying");
+      const statusClass = isApplied ? "badge-status-applied" : "";
       const sourceTag = getSourceTag(j.source);
       const companyPart = (j.company || "").trim()
         ? ` <span style="color:var(--muted); font-weight:500;">/</span> ${escapeHtml(j.company.trim())}`
+        : "";
+      const appliedCheck = isApplied
+        ? ` <span title="Already applied" style="color:#4ade80; font-weight:700; margin-left:4px;">✅</span>`
         : "";
       const metaLine = [j.location, j.work_mode].filter(Boolean).map(escapeHtml).join(" • ");
       const applyLabel =
@@ -944,12 +950,12 @@ function renderJobs() {
           : "External ATS";
 
       return `
-      <div class="job-card ${j.selected ? "selected" : ""}">
+      <div class="job-card ${j.selected && !isApplied ? "selected" : ""}">
         <div class="job-header">
           <div style="display:flex; gap:10px; align-items:flex-start;">
-            <input type="checkbox" ${j.selected ? "checked" : ""} onchange="toggleSelect(${j.id}, this.checked)" style="margin-top:4px; width:16px; height:16px;" />
+            <input type="checkbox" ${j.selected && !isApplied ? "checked" : ""} ${isApplied ? "disabled title='Already applied'" : ""} onchange="toggleSelect(${j.id}, this.checked)" style="margin-top:4px; width:16px; height:16px;" />
             <div>
-              <div class="job-title">${escapeHtml(j.title)}${companyPart} <span style="font-weight:600; font-size:0.86rem; color:#93c5fd;">(${escapeHtml(sourceTag)})</span></div>
+              <div class="job-title">${escapeHtml(j.title)}${companyPart} <span style="font-weight:600; font-size:0.86rem; color:#93c5fd;">(${escapeHtml(sourceTag)})</span>${appliedCheck}</div>
               ${metaLine ? `<div class="job-meta">${metaLine}</div>` : ""}
               <div class="badges">
                 <span class="badge ${scoreClass}">Match: ${j.match_score}%</span>
@@ -957,7 +963,7 @@ function renderJobs() {
                 ${salaryBadgeHtml(j)}
                 <span class="badge badge-lang">Lang: ${(j.language || "pt").toUpperCase()}</span>
                 <span class="badge">${applyLabel}</span>
-                <span class="badge ${statusClass}">Status: ${j.status}</span>
+                <span class="badge ${statusClass}">Status: ${isApplied ? "✅ applied" : j.status}</span>
               </div>
             </div>
           </div>
@@ -971,10 +977,10 @@ function renderJobs() {
           <button class="btn btn-secondary btn-sm" onclick="openBrowser('${escapeJs(j.url)}')">🌐 Open in Browser</button>
           <button
             class="btn btn-success btn-sm apply-now-btn"
-            data-applied="${j.status === "applied" ? "true" : "false"}"
-            ${isApplying || j.status === "applying" || j.status === "applied" ? "disabled" : ""}
+            data-applied="${isApplied ? "true" : "false"}"
+            ${isApplying || isApplied ? "disabled" : ""}
             onclick="applySingle(${j.id})"
-          >${j.status === "applied" ? "✅ Applied" : currentApplyingJobId === j.id || j.status === "applying" ? "⏳ Applying…" : "▶ Apply Now"}</button>
+          >${isApplied ? "✅ Applied" : isActivelyApplying ? "⏳ Applying…" : "▶ Apply Now"}</button>
         </div>
       </div>`;
     })
@@ -1017,7 +1023,7 @@ async function applySelected() {
 
 async function applyAll() {
   if (isApplying) return;
-  const applicable = jobsCache.filter((j) => ["new", "needs_action", "failed"].includes(j.status));
+  const applicable = jobsCache.filter((j) => j.status !== "applied");
   if (!applicable.length) {
     return alert("No pending jobs in the current filtered list to apply for.");
   }
